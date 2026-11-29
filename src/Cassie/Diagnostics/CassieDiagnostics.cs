@@ -22,6 +22,9 @@ public static class CassieDiagnostics
     private static readonly Histogram<double> Duration =
         Meter.CreateHistogram<double>("cassie.client.operation.duration", "ms");
 
+    private static readonly Histogram<double> SemanticDuration =
+        Meter.CreateHistogram<double>("db.client.operation.duration", "s");
+
     internal static OperationScope StartOperation(string operation)
     {
         return new OperationScope(operation);
@@ -72,7 +75,76 @@ public static class CassieDiagnostics
             _operation = operation;
             _activity = ActivitySource.StartActivity($"cassie.{operation}", ActivityKind.Client);
             _ = _activity?.SetTag("db.system", "cassie");
+            _ = _activity?.SetTag("db.system.name", "cassie");
             _ = _activity?.SetTag("db.operation", operation);
+            _ = _activity?.SetTag("db.operation.name", operation.ToUpperInvariant());
+        }
+
+        internal void SetQueryDetails(string sql, string? serverAddress, int? serverPort)
+        {
+            if (_activity is null)
+            {
+                return;
+            }
+
+            var operation = GetSqlOperation(sql);
+            var collection = GetCollectionName(sql);
+            var name = collection is null ? operation : $"{operation} {collection}";
+
+            _activity.DisplayName = name;
+            _ = _activity.SetTag("db.operation.name", operation);
+            _ = _activity.SetTag("db.collection.name", collection);
+
+            if (serverAddress is not null)
+            {
+                _ = _activity.SetTag("server.address", serverAddress);
+            }
+
+            if (serverPort is not null)
+            {
+                _ = _activity.SetTag("server.port", serverPort.Value);
+            }
+        }
+
+        private static string GetSqlOperation(string sql)
+        {
+            var trimmed = sql.TrimStart();
+            var separator = trimmed.IndexOfAny([' ', '\t', '\r', '\n']);
+            var token = separator >= 0 ? trimmed[..separator] : trimmed;
+
+            return token.ToUpperInvariant() switch
+            {
+                "SELECT" or "INSERT" or "UPDATE" or "DELETE" or "COPY" or "BEGIN" or "COMMIT" or "ROLLBACK"
+                    => token.ToUpperInvariant(),
+                _ => "QUERY"
+            };
+        }
+
+        private static string? GetCollectionName(string sql)
+        {
+            if (GetSqlOperation(sql) is "COPY")
+            {
+                return null;
+            }
+
+            char[] separators = [' ', '\t', '\r', '\n', ',', '(', ')', ';'];
+            var words = sql.Split(separators,
+                StringSplitOptions.RemoveEmptyEntries);
+
+            for (var index = 0; index < words.Length - 1; index++)
+            {
+                if (words[index].Equals("FROM", StringComparison.OrdinalIgnoreCase)
+                    || words[index].Equals("INTO", StringComparison.OrdinalIgnoreCase)
+                    || words[index].Equals("UPDATE", StringComparison.OrdinalIgnoreCase)
+                    || words[index].Equals("TABLE", StringComparison.OrdinalIgnoreCase))
+                {
+                    var candidate = words[index + 1].Trim('"');
+                    return candidate;
+                }
+
+            }
+
+            return null;
         }
 
         public void Dispose()
@@ -97,6 +169,11 @@ public static class CassieDiagnostics
             ];
             Operations.Add(1, tags);
             Duration.Record(Stopwatch.GetElapsedTime(_startedAt).TotalMilliseconds, tags);
+            SemanticDuration.Record(
+                Stopwatch.GetElapsedTime(_startedAt).TotalSeconds,
+                new("db.system.name", "cassie"),
+                new("db.operation.name", _operation.ToUpperInvariant()),
+                new("outcome", outcome));
             _activity?.Dispose();
         }
 

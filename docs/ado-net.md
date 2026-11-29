@@ -210,13 +210,16 @@ The provider reports through the standard .NET diagnostics types, all named
 `Cntryl.Cassie` (`CassieDiagnostics.Name`).
 
 - **Tracing.** `CassieDiagnostics.ActivitySource` starts a client activity named
-  `cassie.<operation>` for `connection.open`, `connection.close`, `query`, `batch`,
-  `copy.from`, and `copy.to`. Activities carry `db.system` and `db.operation`
-  tags; a failed operation sets the error status with the exception type name.
+  `cassie.<operation>` for connection, batch, and COPY operations. SQL operations use
+  `<operation> <collection>` where the collection can be inferred safely, for example
+  `SELECT ledger`. Activities carry `db.system.name=cassie`, `db.operation.name`,
+  `db.collection.name`, and server tags where known. A failed operation
+  sets the error status with the exception type name.
 - **Metrics.** `CassieDiagnostics.Meter` publishes the counter
   `cassie.client.operations` and the histogram `cassie.client.operation.duration`
-  (milliseconds), tagged with `db.system`, `db.operation`, and `outcome`
-  (`success` or `error`).
+  (milliseconds), plus `db.client.operation.duration` (seconds). Legacy provider metrics
+  and semantic-convention tags include `db.system`, `db.operation`, `db.system.name`,
+  `db.operation.name`, and `outcome` (`success` or `error`).
 - **Logging.** Set `CassieConnection.LoggerFactory` or
   `CassieDataSource.LoggerFactory` to receive connection opened and closed events
   at Information and operation failures at Warning.
