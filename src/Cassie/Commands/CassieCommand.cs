@@ -318,15 +318,17 @@ public sealed class CassieCommand : DbCommand
         }
 
         connection.ValidateCommandTransaction(DbTransaction);
-        var operationScope = CassieDiagnostics.StartOperation("query");
+        CassieDiagnostics.OperationScope? operationScope = null;
 
         try
         {
             var prepared = PrepareParameters();
-            operationScope.SetQueryDetails(
+            operationScope = CassieDiagnostics.StartOperation(
+                "query",
                 prepared.Sql,
                 connection.DataSource,
-                null);
+                new CassieConnectionStringBuilder(connection.ConnectionString).Port,
+                connection.Database);
             CassieConnection.ValidateSqlText(prepared.Sql);
             ParameterizedQueryBatch.ValidateParameterCount(prepared);
             var schemaOnly = (behavior & CommandBehavior.SchemaOnly) != 0;
@@ -355,8 +357,8 @@ public sealed class CassieCommand : DbCommand
         }
         catch (Exception exception)
         {
-            operationScope.Fail(exception, connection.Logger);
-            operationScope.Dispose();
+            operationScope?.Fail(exception, connection.Logger);
+            operationScope?.Dispose();
             throw;
         }
     }

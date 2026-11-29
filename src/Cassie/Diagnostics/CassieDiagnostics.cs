@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
+using Cntryl.Cassie.Commands;
 using Microsoft.Extensions.Logging;
 
 namespace Cntryl.Cassie.Diagnostics;
@@ -22,12 +23,23 @@ public static class CassieDiagnostics
     private static readonly Histogram<double> Duration =
         Meter.CreateHistogram<double>("cassie.client.operation.duration", "ms");
 
-    private static readonly Histogram<double> SemanticDuration =
+    private static readonly Histogram<double> OperationDuration =
         Meter.CreateHistogram<double>("db.client.operation.duration", "s");
 
     internal static OperationScope StartOperation(string operation)
     {
         return new OperationScope(operation);
+    }
+
+    internal static OperationScope StartOperation(
+        string operation,
+        string? sql,
+        string? serverAddress,
+        int? serverPort,
+        string? database
+    )
+    {
+        return new OperationScope(operation, sql, serverAddress, serverPort, database);
     }
 
     internal static async Task<T> ObserveAsync<T>(string operation, Func<Task<T>> action, ILogger? logger = null)
@@ -66,85 +78,70 @@ public static class CassieDiagnostics
         private readonly Lock _gate = new();
         private readonly string _operation;
         private readonly long _startedAt = Stopwatch.GetTimestamp();
+        private readonly string? _database;
+        private readonly string? _collection;
+        private readonly string? _operationName;
         private bool _disposed;
         private bool _failed;
         private bool _failureLogged;
+        private string? _sqlState;
 
         internal OperationScope(string operation)
+            : this(operation, null, null, null, null)
+        {
+        }
+
+        internal OperationScope(
+            string operation,
+            string? sql,
+            string? serverAddress,
+            int? serverPort,
+            string? database
+        )
         {
             _operation = operation;
-            _activity = ActivitySource.StartActivity($"cassie.{operation}", ActivityKind.Client);
+            _database = database;
+            (_operationName, _collection) = DescribeSql(operation, sql);
+            var spanName = _collection is null
+                ? _operationName
+                : $"{_operationName} {_collection}";
+            _activity = ActivitySource.StartActivity(
+                string.IsNullOrEmpty(spanName) ? $"cassie.{operation}" : spanName,
+                ActivityKind.Client);
             _ = _activity?.SetTag("db.system", "cassie");
             _ = _activity?.SetTag("db.system.name", "cassie");
             _ = _activity?.SetTag("db.operation", operation);
-            _ = _activity?.SetTag("db.operation.name", operation.ToUpperInvariant());
-        }
+            _ = _activity?.SetTag("db.operation.name", _operationName);
 
-        internal void SetQueryDetails(string sql, string? serverAddress, int? serverPort)
-        {
-            if (_activity is null)
+            if (!string.IsNullOrEmpty(_database))
             {
-                return;
+                _ = _activity?.SetTag("db.namespace", _database);
             }
 
-            var operation = GetSqlOperation(sql);
-            var collection = GetCollectionName(sql);
-            var name = collection is null ? operation : $"{operation} {collection}";
-
-            _activity.DisplayName = name;
-            _ = _activity.SetTag("db.operation.name", operation);
-            _ = _activity.SetTag("db.collection.name", collection);
-
-            if (serverAddress is not null)
+            if (!string.IsNullOrEmpty(_collection))
             {
-                _ = _activity.SetTag("server.address", serverAddress);
+                _ = _activity?.SetTag("db.collection.name", _collection);
             }
 
-            if (serverPort is not null)
+            if (!string.IsNullOrEmpty(sql))
             {
-                _ = _activity.SetTag("server.port", serverPort.Value);
-            }
-        }
+                var summary = GetQuerySummary(sql);
 
-        private static string GetSqlOperation(string sql)
-        {
-            var trimmed = sql.TrimStart();
-            var separator = trimmed.IndexOfAny([' ', '\t', '\r', '\n']);
-            var token = separator >= 0 ? trimmed[..separator] : trimmed;
-
-            return token.ToUpperInvariant() switch
-            {
-                "SELECT" or "INSERT" or "UPDATE" or "DELETE" or "COPY" or "BEGIN" or "COMMIT" or "ROLLBACK"
-                    => token.ToUpperInvariant(),
-                _ => "QUERY"
-            };
-        }
-
-        private static string? GetCollectionName(string sql)
-        {
-            if (GetSqlOperation(sql) is "COPY")
-            {
-                return null;
-            }
-
-            char[] separators = [' ', '\t', '\r', '\n', ',', '(', ')', ';'];
-            var words = sql.Split(separators,
-                StringSplitOptions.RemoveEmptyEntries);
-
-            for (var index = 0; index < words.Length - 1; index++)
-            {
-                if (words[index].Equals("FROM", StringComparison.OrdinalIgnoreCase)
-                    || words[index].Equals("INTO", StringComparison.OrdinalIgnoreCase)
-                    || words[index].Equals("UPDATE", StringComparison.OrdinalIgnoreCase)
-                    || words[index].Equals("TABLE", StringComparison.OrdinalIgnoreCase))
+                if (!string.IsNullOrEmpty(summary))
                 {
-                    var candidate = words[index + 1].Trim('"');
-                    return candidate;
+                    _ = _activity?.SetTag("db.query.summary", summary);
                 }
-
             }
 
-            return null;
+            if (!string.IsNullOrEmpty(serverAddress))
+            {
+                _ = _activity?.SetTag("server.address", serverAddress);
+            }
+
+            if (serverPort is > 0)
+            {
+                _ = _activity?.SetTag("server.port", serverPort);
+            }
         }
 
         public void Dispose()
@@ -168,12 +165,17 @@ public static class CassieDiagnostics
                 new("outcome", outcome)
             ];
             Operations.Add(1, tags);
-            Duration.Record(Stopwatch.GetElapsedTime(_startedAt).TotalMilliseconds, tags);
-            SemanticDuration.Record(
-                Stopwatch.GetElapsedTime(_startedAt).TotalSeconds,
+            var elapsed = Stopwatch.GetElapsedTime(_startedAt);
+            Duration.Record(elapsed.TotalMilliseconds, tags);
+            KeyValuePair<string, object?>[] semanticTags =
+            [
                 new("db.system.name", "cassie"),
-                new("db.operation.name", _operation.ToUpperInvariant()),
-                new("outcome", outcome));
+                new("db.operation.name", _operationName ?? _operation),
+                new("db.collection.name", _collection ?? ""),
+                new("error.type", _sqlState ?? (outcome == "error" ? "exception" : "")),
+                new("server.address", "")
+            ];
+            OperationDuration.Record(elapsed.TotalSeconds, semanticTags);
             _activity?.Dispose();
         }
 
@@ -188,6 +190,20 @@ public static class CassieDiagnostics
                 }
 
                 _failed = true;
+                _sqlState = exception is CassieException cassieException
+                    ? cassieException.SqlState
+                    : null;
+
+                if (!string.IsNullOrEmpty(_sqlState))
+                {
+                    _ = _activity?.SetTag("db.response.status_code", _sqlState);
+                    _ = _activity?.SetTag("error.type", _sqlState);
+                }
+                else
+                {
+                    _ = _activity?.SetTag("error.type", exception.GetType().Name);
+                }
+
                 _ = _activity?.SetStatus(ActivityStatusCode.Error, exception.GetType().Name);
 
                 if (logger is not null && !_failureLogged)
@@ -201,6 +217,149 @@ public static class CassieDiagnostics
             {
                 CassieLogging.OperationFailed(logger, _operation, exception.GetType().Name);
             }
+        }
+
+        private static (string Operation, string? Collection) DescribeSql(string operation, string? sql)
+        {
+            if (string.IsNullOrWhiteSpace(sql))
+            {
+                return (operation.ToUpperInvariant(), null);
+            }
+
+            foreach (var token in SqlLexicalTraversal.Read(sql))
+            {
+                if (token.Kind != SqlTokenKind.Identifier)
+                {
+                    continue;
+                }
+
+                var keyword = sql.AsSpan(token.Start, token.Length);
+
+                if (keyword.Equals("select", StringComparison.OrdinalIgnoreCase))
+                {
+                    return ("SELECT", FindCollection(sql, "from"));
+                }
+
+                if (keyword.Equals("insert", StringComparison.OrdinalIgnoreCase))
+                {
+                    return ("INSERT", FindCollection(sql, "into"));
+                }
+
+                if (keyword.Equals("update", StringComparison.OrdinalIgnoreCase))
+                {
+                    return ("UPDATE", FindCollectionAfterFirst(sql));
+                }
+
+                if (keyword.Equals("delete", StringComparison.OrdinalIgnoreCase))
+                {
+                    return ("DELETE", FindCollection(sql, "from"));
+                }
+
+                if (keyword.Equals("copy", StringComparison.OrdinalIgnoreCase))
+                {
+                    return ("COPY", FindCollectionAfterFirst(sql));
+                }
+
+                if (keyword.Equals("begin", StringComparison.OrdinalIgnoreCase))
+                {
+                    return ("BEGIN", null);
+                }
+
+                if (keyword.Equals("commit", StringComparison.OrdinalIgnoreCase))
+                {
+                    return ("COMMIT", null);
+                }
+
+                if (keyword.Equals("rollback", StringComparison.OrdinalIgnoreCase))
+                {
+                    return ("ROLLBACK", null);
+                }
+            }
+
+            return (operation.ToUpperInvariant(), null);
+        }
+
+        private static string? FindCollection(string sql, string marker)
+        {
+            var tokens = SqlLexicalTraversal.Read(sql).ToArray();
+
+            for (var i = 0; i < tokens.Length - 1; i++)
+            {
+                if (tokens[i].Kind != SqlTokenKind.Identifier)
+                {
+                    continue;
+                }
+
+                var text = sql.AsSpan(tokens[i].Start, tokens[i].Length);
+
+                if (text.Equals(marker, StringComparison.OrdinalIgnoreCase))
+                {
+                    var candidate = tokens[i + 1];
+
+                    if (candidate.Kind is SqlTokenKind.Identifier or SqlTokenKind.QuotedIdentifier)
+                    {
+                        return sql.Substring(candidate.Start, candidate.Length).Trim('"');
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        private static string? FindCollectionAfterFirst(string sql)
+        {
+            var sawKeyword = false;
+
+            foreach (var token in SqlLexicalTraversal.Read(sql))
+            {
+                if (token.Kind != SqlTokenKind.Identifier)
+                {
+                    continue;
+                }
+
+                if (!sawKeyword)
+                {
+                    sawKeyword = true;
+                    continue;
+                }
+
+                return sql.Substring(token.Start, token.Length).Trim('"');
+            }
+
+            return null;
+        }
+
+        private static string GetQuerySummary(string sql)
+        {
+            foreach (var token in SqlLexicalTraversal.Read(sql))
+            {
+                if (token.Kind == SqlTokenKind.Identifier)
+                {
+                    var text = sql.AsSpan(token.Start, token.Length);
+
+                    if (text.Equals("select", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return "SELECT";
+                    }
+
+                    if (text.Equals("insert", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return "INSERT";
+                    }
+
+                    if (text.Equals("update", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return "UPDATE";
+                    }
+
+                    if (text.Equals("delete", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return "DELETE";
+                    }
+                }
+            }
+
+            return string.Empty;
         }
     }
 }
