@@ -2,6 +2,7 @@
   <Import Project="../Directory.Build.props"/>
   <PropertyGroup>
     <IsAotCompatible>true</IsAotCompatible>
+    <PackageIcon>branding/cntryl-cat-stack-black.png</PackageIcon>
   </PropertyGroup>
   <!-- The public API is locked: every public member is listed in PublicAPI.Shipped.txt or
        PublicAPI.Unshipped.txt next to the project, and the build fails when the code and the lists disagree. -->
@@ -9,5 +10,6 @@
     <PackageReference Include="Microsoft.CodeAnalysis.PublicApiAnalyzers" Version="5.6.0" PrivateAssets="all"/>
     <AdditionalFiles Include="$(MSBuildProjectDirectory)/PublicAPI.Shipped.txt"/>
     <AdditionalFiles Include="$(MSBuildProjectDirectory)/PublicAPI.Unshipped.txt"/>
+    <None Include="$(MSBuildThisFileDirectory)../branding/cntryl-cat-stack-black.png" Pack="true" PackagePath="branding/" Visible="false"/>
   </ItemGroup>
 </Project>
