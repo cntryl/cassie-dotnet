@@ -147,7 +147,8 @@ internal static class CommandParameterBinder
 
     private static CassiePreparedCommand PrepareStoredProcedure(string sqlText, DbParameterCollection parameters)
     {
-        var procedureName = ProcedureName.Quote(sqlText);
+        var procedureName = SqlIdentifier.QuoteQualified(sqlText,
+            "CommandText must be a procedure name, optionally qualified by schema.", "CommandText", foldUnicode: true);
         List<string> names = [];
         List<object?> values = [];
         List<int> typeOids = [];

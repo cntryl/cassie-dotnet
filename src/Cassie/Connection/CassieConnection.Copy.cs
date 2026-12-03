@@ -57,18 +57,27 @@ public sealed partial class CassieConnection
         }
     }
 
-    internal async Task<int> ExecuteCopyFromAsync(
+    internal Task<int> ExecuteCopyFromAsync(
         string sql,
         Stream source,
         int commandTimeout,
         CancellationToken cancellationToken
     )
     {
+        return ExecuteCopyFromOnLeaseAsync(sql, source, commandTimeout, null, cancellationToken);
+    }
+
+    private async Task<int> ExecuteCopyFromOnLeaseAsync(
+        string sql,
+        Stream source,
+        int commandTimeout,
+        Guid? expectedLease,
+        CancellationToken cancellationToken
+    )
+    {
         ValidateSqlText(sql);
-        var session = RequireSession("The connection is not open.");
-        ThrowIfReaderActive();
         using CommandDeadline deadline = new(new CommandBudget(commandTimeout, Clock), cancellationToken);
-        _gate.Begin();
+        var session = BeginCopyInput(expectedLease);
         var copyMode = false;
         var writingFrame = false;
         byte[]? buffer = null;
@@ -160,6 +169,23 @@ public sealed partial class CassieConnection
             }
 
             AbortIfStillActive();
+        }
+    }
+
+    private PgSession BeginCopyInput(Guid? expectedLease)
+    {
+        lock (_abortGate)
+        {
+            var session = RequireSession("The connection is not open.");
+
+            if (expectedLease is { } lease && SessionIdentity != lease)
+            {
+                throw new InvalidOperationException("The connection was reopened while resolving the binary COPY destination.");
+            }
+
+            ThrowIfReaderActive();
+            _gate.Begin();
+            return session;
         }
     }
 

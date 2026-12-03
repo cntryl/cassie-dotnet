@@ -1,4 +1,10 @@
 #nullable enable
+Cntryl.Cassie.Connection.CassieConnection.BulkCopyAsync(string! table, System.Data.DataTable! data) -> System.Threading.Tasks.Task<int>!
+Cntryl.Cassie.Connection.CassieConnection.BulkCopyAsync(string! table, System.Data.DataTable! data, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task<int>!
+Cntryl.Cassie.Connection.CassieConnection.BulkCopyAsync<T>(string! table, System.Collections.Generic.IAsyncEnumerable<T>! rows, System.Collections.Generic.IReadOnlyList<(string! ColumnName, System.Func<T, object?>! Value)>! columns) -> System.Threading.Tasks.Task<int>!
+Cntryl.Cassie.Connection.CassieConnection.BulkCopyAsync<T>(string! table, System.Collections.Generic.IAsyncEnumerable<T>! rows, System.Collections.Generic.IReadOnlyList<(string! ColumnName, System.Func<T, object?>! Value)>! columns, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task<int>!
+Cntryl.Cassie.Connection.CassieConnection.BulkCopyAsync<T>(string! table, System.Collections.Generic.IEnumerable<T>! rows, System.Collections.Generic.IReadOnlyList<(string! ColumnName, System.Func<T, object?>! Value)>! columns) -> System.Threading.Tasks.Task<int>!
+Cntryl.Cassie.Connection.CassieConnection.BulkCopyAsync<T>(string! table, System.Collections.Generic.IEnumerable<T>! rows, System.Collections.Generic.IReadOnlyList<(string! ColumnName, System.Func<T, object?>! Value)>! columns, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task<int>!
 Cntryl.Cassie.Connection.CassieConnectionStringBuilder.ProtocolVersion.get -> string!
 Cntryl.Cassie.Connection.CassieConnectionStringBuilder.ProtocolVersion.set -> void
 Cntryl.Cassie.Connection.CassieConnectionStringBuilder.TraceContext.get -> bool
