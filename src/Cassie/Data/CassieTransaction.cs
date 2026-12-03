@@ -1,6 +1,7 @@
 using System.Data;
 using System.Data.Common;
 using Cntryl.Cassie.Connection;
+using Cntryl.Cassie.Diagnostics;
 
 namespace Cntryl.Cassie.Data;
 
@@ -130,7 +131,8 @@ public sealed class CassieTransaction : DbTransaction
     private Task CompleteAsync(string sql, CancellationToken cancellationToken)
     {
         EnsureActive();
-        return _connection.EndTransactionAsync(this, sql, cancellationToken);
+        return CassieDiagnostics.ObserveTransactionAsync(sql, IsolationLevel,
+            () => _connection.EndTransactionAsync(this, sql, cancellationToken), _connection.Logger);
     }
 
     private void ExecuteSavepoint(string operation, string name)

@@ -25,7 +25,7 @@ public sealed class SessionMessagesTests
         var expected = Convert.FromHexString("0000001004D2162E0102030480000000");
 
         // Act
-        var packet = SessionMessages.CancelRequest(0x01020304, int.MinValue);
+        var packet = SessionMessages.CancelRequest(0x01020304, [128, 0, 0, 0]);
 
         // Assert
         Assert.Equal(expected, packet);

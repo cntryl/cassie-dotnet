@@ -1,5 +1,6 @@
 using System.Data.Common;
 using System.Globalization;
+using Cntryl.Cassie.Protocol;
 
 namespace Cntryl.Cassie.Connection;
 
@@ -11,7 +12,7 @@ public sealed class CassieConnectionStringBuilder : DbConnectionStringBuilder
         with(StringComparer.OrdinalIgnoreCase),
         "Host", "Port", "Database", "Username", "Password", "Timeout", "Application Name", "Options",
         "SSL Mode", "SSL Root Certificate", "Pooling", "Maximum Pool Size", "Fetch Size", "Command Timeout",
-        "Connection Idle Lifetime", "Connection Lifetime"
+        "Connection Idle Lifetime", "Connection Lifetime", "Protocol Version", "Trace Context"
     ];
 
     /// <summary>Creates an empty connection string builder.</summary>
@@ -73,6 +74,24 @@ public sealed class CassieConnectionStringBuilder : DbConnectionStringBuilder
     {
         get => GetString("Application Name", "Cassie .NET");
         set => this["Application Name"] = value;
+    }
+
+    /// <summary>Gets or sets the required pgwire version, either 3.0 (default) or 3.2.</summary>
+    public string ProtocolVersion
+    {
+        get => ValidateProtocolVersion(GetString("Protocol Version", "3.0"));
+        set => this["Protocol Version"] = ValidateProtocolVersion(value);
+    }
+
+    internal int WireProtocolVersion => ProtocolVersion == "3.2"
+        ? SessionMessages.ProtocolVersion32
+        : SessionMessages.ProtocolVersion3;
+
+    /// <summary>Gets or sets whether query spans propagate W3C trace context to Cassie. Defaults to false.</summary>
+    public bool TraceContext
+    {
+        get => GetBoolean("Trace Context", false);
+        set => this["Trace Context"] = value;
     }
 
     /// <summary>Gets or sets PostgreSQL-compatible startup options, such as <c>-c TimeZone=UTC</c>.</summary>
@@ -167,6 +186,13 @@ public sealed class CassieConnectionStringBuilder : DbConnectionStringBuilder
                 throw new ArgumentException($"Unknown connection string keyword '{key}'.", key);
             }
         }
+    }
+
+    private static string ValidateProtocolVersion(string version)
+    {
+        return version is "3.0" or "3.2"
+            ? version
+            : throw new ArgumentException("Protocol Version must be 3.0 or 3.2.", nameof(version));
     }
 
     private string GetString(string key, string fallback)

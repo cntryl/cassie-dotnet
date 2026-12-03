@@ -164,20 +164,67 @@ public sealed class TlsContractTests
         Assert.Equal(0, peer.EncryptedSessions);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ShouldPreserveRetryableAdmissionSqlStateGivenPasswordSourceWhenServerIsAtCapacity(
+        bool callback
+    )
+    {
+        // Arrange
+        using TlsPeer peer = new(true, "53300");
+        using var source = CreateSource(peer, callback);
+        await using var connection = source.CreateConnection();
+
+        // Act
+        var error = await Assert.ThrowsAsync<CassieException>(connection.OpenAsync);
+
+        // Assert
+        Assert.Equal("53300", error.SqlState);
+        Assert.True(error.IsTransient);
+        Assert.Equal(callback ? null : "server error detail", error.Detail);
+        Assert.Equal(callback ? "Cassie rejected the connection during startup." : "server error message", error.Message);
+    }
+
+    [Fact]
+    public async Task ShouldRedactAuthenticationFailureGivenPasswordProviderWhenStartupRejectsCredentials()
+    {
+        // Arrange
+        using TlsPeer peer = new(true, "28P01");
+        using var source = CreateSource(peer, callback: true);
+        await using var connection = source.CreateConnection();
+
+        // Act
+        var error = await Assert.ThrowsAsync<IOException>(connection.OpenAsync);
+
+        // Assert
+        Assert.Equal("Cassie rejected the connection during startup.", error.Message);
+    }
+
+    private static CassieDataSource CreateSource(TlsPeer peer, bool callback)
+    {
+        var settings = peer.ConnectionString("localhost", "SSL Mode=Require", true, includePassword: !callback);
+        return callback
+            ? new CassieDataSource(settings, TimeProvider.System, _ => ValueTask.FromResult("fixture"))
+            : new CassieDataSource(settings);
+    }
+
     /// <summary>A pgwire peer that answers SSLRequest, optionally completes a TLS handshake, and serves one-row queries.</summary>
     private sealed class TlsPeer : IDisposable
     {
         private const int SslRequestCode = 80877103;
         private readonly bool _acceptTls;
+        private readonly string? _startupErrorState;
         private readonly X509Certificate2 _certificate;
         private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
         private readonly string _trustBundlePath;
         private int _cleartextSessions;
         private int _encryptedSessions;
 
-        internal TlsPeer(bool acceptTls)
+        internal TlsPeer(bool acceptTls, string? startupErrorState = null)
         {
             _acceptTls = acceptTls;
+            _startupErrorState = startupErrorState;
             _certificate = CreateCertificate();
             _trustBundlePath = Path.Combine(Path.GetTempPath(), "cassie-tls-" + Guid.NewGuid().ToString("N") + ".pem");
             File.WriteAllText(_trustBundlePath, _certificate.ExportCertificatePem());
@@ -199,12 +246,13 @@ public sealed class TlsContractTests
             File.Delete(_trustBundlePath);
         }
 
-        internal string ConnectionString(string host, string mode, bool trustPeer)
+        internal string ConnectionString(string host, string mode, bool trustPeer, bool includePassword = true)
         {
             var port = ((IPEndPoint)_listener.LocalEndpoint).Port;
             var trust = trustPeer ? $"SSL Root Certificate={_trustBundlePath};" : string.Empty;
+            var password = includePassword ? "Password=secret;" : string.Empty;
             return
-                $"Host={host};Port={port};Database=ledger;Username=app;Password=secret;{mode};{trust}Timeout=10;Pooling=false";
+                $"Host={host};Port={port};Database=ledger;Username=app;{password}{mode};{trust}Timeout=10;Pooling=false";
         }
 
         private static X509Certificate2 CreateCertificate()
@@ -275,6 +323,14 @@ public sealed class TlsContractTests
                         var length = new byte[4];
                         await stream.ReadExactlyAsync(length);
                         await stream.ReadExactlyAsync(new byte[BinaryPrimitives.ReadInt32BigEndian(length) - 4]);
+
+                        if (_startupErrorState is { } sqlState)
+                        {
+                            await stream.WriteAsync(Frame('E',
+                                Encoding.UTF8.GetBytes($"SFATAL\0C{sqlState}\0Mserver error message\0Dserver error detail\0\0")));
+                            return;
+                        }
+
                         await stream.WriteAsync(Frame('R', [0, 0, 0, 0]));
                         await stream.WriteAsync(Frame('K', [0, 0, 0, 42, 0, 0, 0, 7]));
 

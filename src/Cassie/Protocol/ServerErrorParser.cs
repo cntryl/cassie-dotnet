@@ -5,6 +5,35 @@ internal static class ServerErrorParser
 {
     private const string FallbackMessage = "Cassie returned an error without a message.";
 
+    /// <summary>Checks a SQLSTATE without decoding error messages or other server-provided text.</summary>
+    public static bool HasSqlState(ReadOnlySpan<byte> payload, ReadOnlySpan<byte> expected)
+    {
+        var matches = false;
+
+        while (!payload.IsEmpty && payload[0] != 0)
+        {
+            var tag = payload[0];
+            payload = payload[1..];
+            var end = payload.IndexOf((byte)0);
+
+            if (end < 0)
+            {
+                return false;
+            }
+
+
+            if (tag == (byte)'C')
+            {
+                matches = payload[..end].SequenceEqual(expected);
+            }
+
+
+            payload = payload[(end + 1)..];
+        }
+
+        return !payload.IsEmpty && matches;
+    }
+
     public static CassieException Parse(byte[] payload)
     {
         ArgumentNullException.ThrowIfNull(payload);

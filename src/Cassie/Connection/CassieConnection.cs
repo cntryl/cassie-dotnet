@@ -26,6 +26,7 @@ public sealed partial class CassieConnection(TimeProvider timeProvider) : DbConn
     private PgSession? _session;
     private ConnectionState _state;
     private bool _synchronous;
+    private bool _traceContext;
 
     /// <summary>Creates a closed connection using the system clock.</summary>
     public CassieConnection() : this(TimeProvider.System)
@@ -267,6 +268,7 @@ public sealed partial class CassieConnection(TimeProvider timeProvider) : DbConn
 
         var settings = ValidateSettings();
         _portalPageFrames = ExtendedQueryMessages.ExecutePageFrames(settings.FetchSize);
+        _traceContext = settings.TraceContext;
         CassieConnectionPool? pool = null;
         string? poolKey = null;
 
@@ -279,6 +281,7 @@ public sealed partial class CassieConnection(TimeProvider timeProvider) : DbConn
         var duration = settings.Timeout > 0 ? TimeSpan.FromSeconds(settings.Timeout) : Timeout.InfiniteTimeSpan;
         using var deadline = new OperationTimeout(duration, Clock, cancellationToken);
         var holdsPoolSlot = false;
+        var connecting = false;
 
         try
         {
@@ -291,6 +294,7 @@ public sealed partial class CassieConnection(TimeProvider timeProvider) : DbConn
                 (session, poolKey, pool) = await RentFromPoolAsync(settings, poolKey!, pool, _synchronous, deadline.Token)
                     .ConfigureAwait(false);
                 holdsPoolSlot = true;
+                connecting = session is null;
             }
 
 
@@ -302,6 +306,8 @@ public sealed partial class CassieConnection(TimeProvider timeProvider) : DbConn
                 session = await PgSessionConnector
                     .ConnectAsync(settings, password, PasswordProvider is not null, _synchronous, Clock, deadline.Token)
                     .ConfigureAwait(false);
+                pool?.CompleteConnectionOpen();
+                connecting = false;
             }
 
             session.SynchronousIO = _synchronous;
@@ -319,12 +325,12 @@ public sealed partial class CassieConnection(TimeProvider timeProvider) : DbConn
         }
         catch (OperationCanceledException) when (deadline.Elapsed && !cancellationToken.IsCancellationRequested)
         {
-            await AbandonOpenAsync(pool, holdsPoolSlot).ConfigureAwait(false);
+            await AbandonOpenAsync(pool, holdsPoolSlot, connecting).ConfigureAwait(false);
             throw new TimeoutException($"Opening a Cassie connection exceeded {settings.Timeout} seconds.");
         }
         catch
         {
-            await AbandonOpenAsync(pool, holdsPoolSlot).ConfigureAwait(false);
+            await AbandonOpenAsync(pool, holdsPoolSlot, connecting).ConfigureAwait(false);
             throw;
         }
     }
@@ -382,6 +388,7 @@ public sealed partial class CassieConnection(TimeProvider timeProvider) : DbConn
         ValidateProtocolString(settings.Database, nameof(CassieConnectionStringBuilder.Database));
         ValidateProtocolString(settings.ApplicationName, nameof(CassieConnectionStringBuilder.ApplicationName));
         _ = settings.Options;
+        _ = settings.ProtocolVersion;
         ValidateProtocolString(settings.SslRootCertificate, nameof(CassieConnectionStringBuilder.SslRootCertificate));
 
         if (string.IsNullOrWhiteSpace(settings.Username))
@@ -422,13 +429,13 @@ public sealed partial class CassieConnection(TimeProvider timeProvider) : DbConn
         }
     }
 
-    private async Task AbandonOpenAsync(CassieConnectionPool? pool, bool holdsPoolSlot)
+    private async Task AbandonOpenAsync(CassieConnectionPool? pool, bool holdsPoolSlot, bool connecting)
     {
         await DisposeTransportAsync().ConfigureAwait(false);
 
         if (holdsPoolSlot)
         {
-            pool?.ReleaseReservedSlot();
+            pool?.ReleaseReservedSlot(connecting);
         }
 
 

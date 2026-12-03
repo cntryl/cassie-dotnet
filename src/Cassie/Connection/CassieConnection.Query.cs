@@ -27,7 +27,8 @@ public sealed partial class CassieConnection
     {
         var session = RequireSession("The connection is not open.");
         ThrowIfReaderActive();
-        var query = Encoding.UTF8.GetBytes(sql + "\0");
+        var traceComment = _traceContext ? operationScope?.GetTraceComment() : null;
+        var query = Encoding.UTF8.GetBytes(traceComment is null ? sql + "\0" : traceComment + " " + sql + "\0");
 
         if (refreshDateStyle)
         {
@@ -68,8 +69,11 @@ public sealed partial class CassieConnection
             }
             else
             {
+                var traceComment = _traceContext && session.SupportsTraceContext
+                    ? operationScope?.GetTraceComment()
+                    : null;
                 ParameterizedQueryBatch.AppendExecuteRequest(batch, prepared, statementName, binaryResults,
-                    _portalPageFrames, encodedParameters);
+                    _portalPageFrames, encodedParameters, traceComment);
             }
 
             if (!binaryResults)

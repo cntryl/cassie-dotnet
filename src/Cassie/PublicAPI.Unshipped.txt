@@ -1,4 +1,8 @@
 #nullable enable
+Cntryl.Cassie.Connection.CassieConnectionStringBuilder.ProtocolVersion.get -> string!
+Cntryl.Cassie.Connection.CassieConnectionStringBuilder.ProtocolVersion.set -> void
+Cntryl.Cassie.Connection.CassieConnectionStringBuilder.TraceContext.get -> bool
+Cntryl.Cassie.Connection.CassieConnectionStringBuilder.TraceContext.set -> void
 Cntryl.Cassie.Connection.CassieConnection.CassieConnection(System.TimeProvider! timeProvider) -> void
 Cntryl.Cassie.Connection.CassieDataSource.CassieDataSource(string! connectionString, System.TimeProvider! timeProvider) -> void
 Cntryl.Cassie.Rest.CassieRestClient.CassieRestClient(System.Net.Http.HttpClient! httpClient, System.TimeProvider! timeProvider) -> void

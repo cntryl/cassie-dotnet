@@ -117,6 +117,7 @@ internal static class CassieConnectionPools
             trustBundleFingerprint,
             settings.ApplicationName,
             settings.Options,
+            settings.ProtocolVersion,
             settings.MaxPoolSize.ToString(CultureInfo.InvariantCulture),
             settings.ConnectionIdleLifetime.ToString(CultureInfo.InvariantCulture),
             settings.ConnectionLifetime.ToString(CultureInfo.InvariantCulture)

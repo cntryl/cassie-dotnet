@@ -10,6 +10,7 @@ internal static class PgSessionConnector
 {
     private const int AuthenticationOk = 0;
     private const int AuthenticationCleartextPassword = 3;
+    private const string RejectedStartup = "Cassie rejected the connection during startup.";
 
     public static async Task<PgSession> ConnectAsync(
         CassieConnectionStringBuilder settings,
@@ -45,14 +46,16 @@ internal static class PgSessionConnector
 
             session.UseStream(new ReadBufferedStream(session.Stream) { Synchronous = synchronous });
 
+            var protocolVersion = settings.WireProtocolVersion;
             await session.Stream
                 .WriteAsync(
                     SessionMessages.Startup(settings.Username, settings.Database, settings.ApplicationName,
-                        settings.Options), cancellationToken).ConfigureAwait(false);
-            var (serverVersion, processId, secretKey) =
-                await AuthenticateAsync(session.Stream, password, redactStartupErrors, session.DateStyle, cancellationToken)
+                        settings.Options, protocolVersion), cancellationToken).ConfigureAwait(false);
+            var (serverVersion, processId, secretKey, supportsTraceContext) =
+                await AuthenticateAsync(session.Stream, password, redactStartupErrors, session.DateStyle, protocolVersion,
+                        cancellationToken)
                     .ConfigureAwait(false);
-            session.Identify(serverVersion, processId, secretKey);
+            session.Identify(serverVersion, processId, secretKey, supportsTraceContext);
             session.DateStyle.CompleteStartup();
             return session;
         }
@@ -63,18 +66,21 @@ internal static class PgSessionConnector
         }
     }
 
-    private static async Task<(string ServerVersion, int ProcessId, int SecretKey)> AuthenticateAsync(
+    private static async Task<(string ServerVersion, int ProcessId, ReadOnlyMemory<byte> SecretKey, bool TraceContext)>
+        AuthenticateAsync(
         Stream stream,
         string password,
         bool redactStartupErrors,
         DateStyleTracker dateStyle,
+        int protocolVersion,
         CancellationToken cancellationToken
     )
     {
         var authenticated = false;
         var serverVersion = string.Empty;
         var processId = 0;
-        var secretKey = 0;
+        ReadOnlyMemory<byte> secretKey = default;
+        var supportsTraceContext = false;
 
         while (true)
         {
@@ -92,33 +98,52 @@ internal static class PgSessionConnector
                     {
                         serverVersion = value;
                     }
+                    else if (name == "cassie_traceparent")
+                    {
+                        supportsTraceContext = value == "1";
+                    }
 
                     dateStyle.ApplyParameterStatus(name, value);
                     break;
                 case BackendMessage.BackendKeyData:
-                    if (payload.Length != 8)
+                    if (!SessionMessages.IsBackendKeyDataLengthValid(protocolVersion, payload.Length))
                     {
                         throw new IOException("Invalid backend key data frame.");
                     }
 
                     processId = BinaryPrimitives.ReadInt32BigEndian(payload);
-                    secretKey = BinaryPrimitives.ReadInt32BigEndian(payload.AsSpan(4));
+                    secretKey = payload.AsMemory(sizeof(int));
+                    break;
+                case BackendMessage.NegotiateProtocolVersion:
+                    SessionMessages.ValidateNegotiatedVersion(payload, protocolVersion);
                     break;
                 case BackendMessage.ErrorResponse:
-                    throw redactStartupErrors
-                        ? new IOException("Cassie rejected the connection during startup.")
-                        : ServerErrorParser.Parse(payload);
+                    throw redactStartupErrors ? ParseRedactedStartupError(payload) : ServerErrorParser.Parse(payload);
                 case BackendMessage.ReadyForQuery:
                     if (!authenticated)
                     {
                         throw new IOException("The server became ready before authentication completed.");
                     }
 
+
+                    if (protocolVersion == SessionMessages.ProtocolVersion32 && secretKey.IsEmpty)
+                    {
+                        throw new IOException("Cassie did not supply the required pgwire 3.2 cancellation key.");
+                    }
+
+
                     return dateStyle.TryObserveReadyForQuery(payload)
-                        ? (serverVersion, processId, secretKey)
+                        ? (serverVersion, processId, secretKey, supportsTraceContext)
                         : throw new IOException("Cassie returned an invalid ReadyForQuery transaction status.");
             }
         }
+    }
+
+    private static Exception ParseRedactedStartupError(byte[] payload)
+    {
+        return ServerErrorParser.HasSqlState(payload, "53300"u8)
+            ? new CassieException(RejectedStartup, "53300")
+            : new IOException(RejectedStartup);
     }
 
     /// <summary>Answers an authentication request; returns true once the server reports success.</summary>

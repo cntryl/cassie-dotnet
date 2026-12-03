@@ -323,10 +323,14 @@ public sealed class CassieCommand : DbCommand
         try
         {
             var prepared = PrepareParameters();
-            operationScope.SetQueryDetails(
-                prepared.Sql,
-                connection.DataSource,
-                null);
+
+            if (operationScope.ShouldDescribeQuery)
+            {
+                CassieConnectionStringBuilder settings = [with(connection.ConnectionString)];
+                var database = string.IsNullOrEmpty(settings.Database) ? settings.Username : settings.Database;
+                operationScope.SetQueryDetails(prepared.Sql, settings.Host, settings.Port, database);
+            }
+
             CassieConnection.ValidateSqlText(prepared.Sql);
             ParameterizedQueryBatch.ValidateParameterCount(prepared);
             var schemaOnly = (behavior & CommandBehavior.SchemaOnly) != 0;

@@ -10,6 +10,75 @@ namespace Cntryl.Cassie.Tests.Data;
 
 public sealed class SimpleQueryContractTests
 {
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2)]
+    public async Task ShouldKeepZeroColumnResultGivenFollowupResultWhenReaderAdvances(int rows)
+    {
+        // Arrange
+        var cancellationToken = TestContext.Current.CancellationToken;
+        using TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var peer = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync(cancellationToken);
+            var stream = client.GetStream();
+            var startup = new byte[8];
+            await stream.ReadExactlyAsync(startup, cancellationToken);
+            await ReadStartupPacketAsync(stream, startup);
+            await WriteFrameAsync(stream, (byte)'R', [0, 0, 0, 0]);
+            await WriteFrameAsync(stream, (byte)'Z', [(byte)'I']);
+            Assert.Equal((byte)'Q', (await ReadFrontendFrameAsync(stream))[0]);
+            await WriteFrameAsync(stream, (byte)'T', [0, 0]);
+
+            for (var index = 0; index < rows; index++)
+            {
+                await WriteFrameAsync(stream, (byte)'D', [0, 0]);
+            }
+
+            await WriteFrameAsync(stream, (byte)'C', Encoding.UTF8.GetBytes($"SELECT {rows}\0"));
+            await WriteFrameAsync(stream, (byte)'T', [0, 1, .. "value\0"u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 23,
+                0, 4, 255, 255, 255, 255, 0, 0]);
+            await WriteFrameAsync(stream, (byte)'D', [0, 1, 0, 0, 0, 1, (byte)'7']);
+            await WriteFrameAsync(stream, (byte)'C', "SELECT 1\0"u8.ToArray());
+            await WriteFrameAsync(stream, (byte)'Z', [(byte)'I']);
+        }, cancellationToken);
+        await using CassieConnection connection = new()
+        {
+            ConnectionString =
+                $"Host=127.0.0.1;Port={port};Database=ledger;Username=app;SSL Mode=Disable;Timeout=3;Pooling=false"
+        };
+        await connection.OpenAsync(cancellationToken);
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT FROM ledger; SELECT 7";
+
+        // Act
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var fields = reader.FieldCount;
+        var hasRows = reader.HasRows;
+        using var schema = await reader.GetSchemaTableAsync(cancellationToken);
+        var seen = 0;
+
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            seen++;
+        }
+
+        // Assert
+        Assert.Equal(0, fields);
+        Assert.NotNull(schema);
+        Assert.Empty(schema.Rows);
+        Assert.Equal(rows > 0, hasRows);
+        Assert.Equal(rows, seen);
+        Assert.True(await reader.NextResultAsync(cancellationToken));
+        Assert.True(await reader.ReadAsync(cancellationToken));
+        Assert.Equal(7, reader.GetInt32(0));
+        Assert.False(await reader.NextResultAsync(cancellationToken));
+        Assert.Null(await reader.GetSchemaTableAsync(cancellationToken));
+        await peer;
+    }
+
     [Fact]
     public async Task ShouldStreamTextRowsGivenSimpleQueryWhenReaderAdvances()
     {

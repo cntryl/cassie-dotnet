@@ -3,6 +3,7 @@ using System.Data.Common;
 using System.Net.Sockets;
 using System.Text;
 using Cntryl.Cassie.Data;
+using Cntryl.Cassie.Diagnostics;
 using Cntryl.Cassie.Protocol;
 
 namespace Cntryl.Cassie.Connection;
@@ -227,7 +228,9 @@ public sealed partial class CassieConnection
         var level = effective switch
         {
             IsolationLevel.ReadCommitted => "READ COMMITTED",
-            _ => throw new NotSupportedException($"Cassie does not support isolation level '{isolationLevel}'.")
+            IsolationLevel.RepeatableRead or IsolationLevel.Snapshot => "REPEATABLE READ",
+            _ => throw new NotSupportedException(
+                $"Cassie does not support isolation level '{isolationLevel}'. Supported levels are ReadCommitted, RepeatableRead, and Snapshot.")
         };
 
         if (_state != ConnectionState.Open)
@@ -244,7 +247,9 @@ public sealed partial class CassieConnection
 
         try
         {
-            await ExecuteControlQueryAsync($"BEGIN ISOLATION LEVEL {level}", cancellationToken).ConfigureAwait(false);
+            await CassieDiagnostics.ObserveTransactionAsync("BEGIN", effective,
+                () => ExecuteControlQueryAsync($"BEGIN ISOLATION LEVEL {level}", cancellationToken), Logger)
+                .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {

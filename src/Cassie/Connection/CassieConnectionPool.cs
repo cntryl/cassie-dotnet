@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using Cntryl.Cassie.Diagnostics;
 
 namespace Cntryl.Cassie.Connection;
 
@@ -15,6 +16,7 @@ internal sealed class CassieConnectionPool(
     private readonly Queue<PgSession> _idle = new();
     private bool _cleared;
     private int _physicalCount;
+    private int _connecting;
     private int _waiters;
 
     internal Task<(PgSession? Session, bool ReservedSlot)> RentAsync(
@@ -22,11 +24,17 @@ internal sealed class CassieConnectionPool(
         CancellationToken cancellationToken
     )
     {
-        return synchronous ? Task.FromResult(Rent(cancellationToken)) : RentCoreAsync(cancellationToken);
+        var name = CassiePoolDiagnostics.Register(this);
+        return synchronous ? Task.FromResult(Rent(name, cancellationToken)) : RentCoreAsync(name, cancellationToken);
     }
 
-    private async Task<(PgSession? Session, bool ReservedSlot)> RentCoreAsync(CancellationToken cancellationToken)
+    private async Task<(PgSession? Session, bool ReservedSlot)> RentCoreAsync(
+        string name,
+        CancellationToken cancellationToken
+    )
     {
+        long? waitStarted = null;
+
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -35,11 +43,13 @@ internal sealed class CassieConnectionPool(
             switch (outcome)
             {
                 case RentOutcome.Rented:
+                    RecordSuccessfulWait(name, waitStarted);
                     return (session, session is null);
                 case RentOutcome.Stale:
                     await session!.DisposeAsync().ConfigureAwait(false);
                     break;
                 default:
+                    waitStarted ??= clock.GetTimestamp();
                     try
                     {
                         await _changed.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -55,8 +65,10 @@ internal sealed class CassieConnectionPool(
     }
 
     /// <summary>The blocking form, used by synchronous opens: it waits on the calling thread.</summary>
-    private (PgSession? Session, bool ReservedSlot) Rent(CancellationToken cancellationToken)
+    private (PgSession? Session, bool ReservedSlot) Rent(string name, CancellationToken cancellationToken)
     {
+        long? waitStarted = null;
+
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -65,11 +77,13 @@ internal sealed class CassieConnectionPool(
             switch (outcome)
             {
                 case RentOutcome.Rented:
+                    RecordSuccessfulWait(name, waitStarted);
                     return (session, session is null);
                 case RentOutcome.Stale:
                     session!.Dispose();
                     break;
                 default:
+                    waitStarted ??= clock.GetTimestamp();
                     try
                     {
                         _changed.Wait(cancellationToken);
@@ -81,6 +95,22 @@ internal sealed class CassieConnectionPool(
 
                     break;
             }
+        }
+    }
+
+    private void RecordSuccessfulWait(string name, long? waitStarted)
+    {
+        if (waitStarted is { } started)
+        {
+            CassiePoolDiagnostics.RecordWait(name, clock.GetElapsedTime(started));
+        }
+    }
+
+    private void StopWaiting()
+    {
+        lock (_gate)
+        {
+            _waiters--;
         }
     }
 
@@ -106,6 +136,7 @@ internal sealed class CassieConnectionPool(
             if (_physicalCount < maximumPoolSize)
             {
                 _physicalCount++;
+                _connecting++;
                 return (RentOutcome.Rented, null);
             }
 
@@ -114,11 +145,11 @@ internal sealed class CassieConnectionPool(
         }
     }
 
-    private void StopWaiting()
+    internal (int Idle, int Used, int Max)? GetDiagnosticsSnapshot()
     {
         lock (_gate)
         {
-            _waiters--;
+            return _cleared ? null : (_idle.Count, _physicalCount - _connecting - _idle.Count, maximumPoolSize);
         }
     }
 
@@ -162,11 +193,25 @@ internal sealed class CassieConnectionPool(
         }
     }
 
-    internal void ReleaseReservedSlot()
+    /// <summary>Marks a reserved slot as a physical session after successful startup.</summary>
+    internal void CompleteConnectionOpen()
+    {
+        lock (_gate)
+        {
+            _connecting--;
+        }
+    }
+
+    internal void ReleaseReservedSlot(bool connecting = false)
     {
         lock (_gate)
         {
             _physicalCount--;
+
+            if (connecting)
+            {
+                _connecting--;
+            }
         }
 
         SignalWaiter();

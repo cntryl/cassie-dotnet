@@ -13,6 +13,55 @@ namespace Cntryl.Cassie.Tests.Data;
 
 public sealed class PortalStreamingContractTests
 {
+    [Theory]
+    [InlineData(1, 1, false)]
+    [InlineData(2, 0, false)]
+    [InlineData(3, 1, false)]
+    [InlineData(4, 0, true)]
+    [InlineData(3, 3, true)]
+    public async Task ShouldCountAllReturnedMutationRowsGivenPagedPortalWhenReadOrDrained(
+        int rows,
+        int finalTagCount,
+        bool drain
+    )
+    {
+        // Arrange
+        var cancellationToken = TestContext.Current.CancellationToken;
+        using TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var peer = Task.Run(async () => await ServePagedMutationAsync(listener, rows, finalTagCount, cancellationToken),
+            cancellationToken);
+        await using CassieConnection connection = new()
+        {
+            ConnectionString =
+                $"Host=127.0.0.1;Port={port};Database=ledger;Username=app;Password=secret;SSL Mode=Disable;Timeout=3;Pooling=false;Fetch Size=2"
+        };
+        await connection.OpenAsync(cancellationToken);
+        using var command = connection.CreateCommand();
+        command.CommandText = "INSERT INTO ledger VALUES (@value) RETURNING id";
+        _ = command.Parameters.Add(new CassieParameter { ParameterName = "value", Value = 7 });
+
+        // Act
+        int affected;
+
+        if (drain)
+        {
+            await using var reader = await command.ExecuteReaderAsync(CommandBehavior.SingleRow, cancellationToken);
+            _ = await reader.ReadAsync(cancellationToken);
+            await reader.CloseAsync();
+            affected = reader.RecordsAffected;
+        }
+        else
+        {
+            affected = await command.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        // Assert
+        await peer;
+        Assert.Equal(rows, affected);
+    }
+
     [Fact]
     public async Task ShouldResumeBoundedPortalPagesGivenParameterizedQueryWhenReaderReadsRows()
     {
@@ -127,6 +176,45 @@ public sealed class PortalStreamingContractTests
         // Assert
         Assert.Equal(ConnectionState.Open, state);
         Assert.Equal(2, followupValue);
+    }
+
+    private static async Task ServePagedMutationAsync(
+        TcpListener listener,
+        int rows,
+        int finalTagCount,
+        CancellationToken cancellationToken
+    )
+    {
+        using var client = await listener.AcceptTcpClientAsync(cancellationToken);
+        var stream = client.GetStream();
+        await ReadStartupAsync(stream);
+        await WriteFrameAsync(stream, (byte)'R', Int32(0));
+        await WriteFrameAsync(stream, (byte)'Z', [(byte)'I']);
+
+        foreach (var tag in "PBDEH")
+        {
+            Assert.Equal((byte)tag, (await ReadFrameAsync(stream, cancellationToken)).Tag);
+        }
+
+        await WriteFrameAsync(stream, (byte)'1', []);
+        await WriteFrameAsync(stream, (byte)'2', []);
+        await WriteFrameAsync(stream, (byte)'T', RowDescription());
+
+        for (var row = 1; row <= rows; row++)
+        {
+            await WriteFrameAsync(stream, (byte)'D', DataRow(row));
+
+            if (row % 2 == 0)
+            {
+                await WriteFrameAsync(stream, (byte)'s', []);
+                Assert.Equal((byte)'E', (await ReadFrameAsync(stream, cancellationToken)).Tag);
+                Assert.Equal((byte)'H', (await ReadFrameAsync(stream, cancellationToken)).Tag);
+            }
+        }
+
+        await WriteFrameAsync(stream, (byte)'C', CString($"INSERT 0 {finalTagCount}"));
+        Assert.Equal((byte)'S', (await ReadFrameAsync(stream, cancellationToken)).Tag);
+        await WriteFrameAsync(stream, (byte)'Z', [(byte)'I']);
     }
 
     private static async Task<PortalTrace> ServePagedQueryAsync(TcpListener listener)

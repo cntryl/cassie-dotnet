@@ -24,11 +24,19 @@ internal static class ParameterizedQueryBatch
         string? statementName,
         bool binaryResults,
         byte[] portalPageFrames,
-        EncodedParameters? encodedParameters = null
+        EncodedParameters? encodedParameters = null,
+        string? traceComment = null
     )
     {
         encodedParameters ??= EncodeParameters(prepared);
         AppendParse(batch, prepared, statementName);
+
+        if (traceComment is not null)
+        {
+            using var trace = ExtendedQueryMessages.Parse("_cassie.traceparent", traceComment, []);
+            PgWriter.AppendFrame(batch, FrontendMessage.Parse, trace);
+        }
+
         using (MemoryStream bind = new())
         {
             try

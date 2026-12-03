@@ -5,6 +5,7 @@ using System.Diagnostics.Metrics;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using Cntryl.Cassie.Commands;
 using Cntryl.Cassie.Connection;
 using Cntryl.Cassie.Diagnostics;
 using Microsoft.Extensions.Logging;
@@ -14,6 +15,210 @@ namespace Cntryl.Cassie.Tests.Diagnostics;
 
 public sealed class DiagnosticsContractTests
 {
+    [Theory]
+    [InlineData(true, true, true)]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, true)]
+    [InlineData(true, true, false)]
+    public async Task ShouldSendParentOnlyForEnabledSupportedCommandsGivenTraceContextWhenExecuted(
+        bool enabled,
+        bool capability,
+        bool extended
+    )
+    {
+        // Arrange
+        var cancellationToken = TestContext.Current.CancellationToken;
+        using Activity parent = new("fixture");
+        _ = parent.SetIdFormat(ActivityIdFormat.W3C).Start();
+        string? sentParent = null;
+        using ActivityListener source = new()
+        {
+            ShouldListenTo = static activitySource => activitySource.Name == CassieDiagnostics.Name,
+            Sample = SampleActivity,
+            ActivityStarted = activity =>
+            {
+                if (activity.ParentSpanId == parent.SpanId && activity.OperationName == "cassie.query")
+                {
+                    sentParent = activity.Id;
+                }
+            }
+        };
+        ActivitySource.AddActivityListener(source);
+        using TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var peer = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync(cancellationToken);
+            return await ServeTracedQueryAsync(client.GetStream(), capability, extended);
+        }, cancellationToken);
+        await using CassieConnection connection = new()
+        {
+            ConnectionString =
+                $"Host=127.0.0.1;Port={port};Database=ledger;Username=app;SSL Mode=Disable;Pooling=false;Trace Context={enabled}"
+        };
+        await connection.OpenAsync(cancellationToken);
+        using var command = connection.CreateCommand();
+
+        if (extended)
+        {
+            command.CommandText = "SELECT @value::int";
+            _ = command.Parameters.Add(new CassieParameter { ParameterName = "value", Value = 7 });
+        }
+        else
+        {
+            command.CommandText = "SELECT 7";
+        }
+
+        // Act
+        var scalar = await command.ExecuteScalarAsync(cancellationToken);
+
+        // Assert
+        var carrier = await peer;
+        Assert.Equal(7, scalar);
+
+        if (enabled && (!extended || capability))
+        {
+            if (extended)
+            {
+                Assert.StartsWith("_cassie.traceparent\0", carrier, StringComparison.Ordinal);
+            }
+
+
+            Assert.NotNull(sentParent);
+            Assert.Contains($"/*traceparent='{sentParent}'*/", carrier, StringComparison.Ordinal);
+        }
+        else
+        {
+            Assert.DoesNotContain("traceparent", carrier, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task ShouldMeasurePoolWaitingGivenFullPoolWhenReservationBecomesAvailable()
+    {
+        // Arrange
+        var cancellationToken = TestContext.Current.CancellationToken;
+        ConcurrentQueue<string> metrics = new();
+        using MeterListener listener = new();
+        listener.InstrumentPublished = static (instrument, attached) =>
+        {
+            if (instrument.Meter.Name == CassieDiagnostics.Name)
+            {
+                attached.EnableMeasurementEvents(instrument);
+            }
+        };
+        listener.SetMeasurementEventCallback<double>((instrument, _, _, _) => metrics.Enqueue(instrument.Name));
+        listener.SetMeasurementEventCallback<int>((instrument, _, _, _) => metrics.Enqueue(instrument.Name));
+        listener.Start();
+        CassieConnectionPool pool = new(1, TimeSpan.Zero, TimeSpan.Zero, TimeProvider.System);
+        _ = await pool.RentAsync(false, cancellationToken);
+        var waiting = pool.RentAsync(false, cancellationToken);
+        Assert.False(waiting.IsCompleted);
+        var snapshot = pool.GetDiagnosticsSnapshot();
+
+        // Act
+        listener.RecordObservableInstruments();
+        pool.ReleaseReservedSlot(connecting: true);
+        var (_, reserved) = await waiting;
+        pool.ReleaseReservedSlot(connecting: true);
+        await pool.ClearAsync();
+
+        // Assert
+        Assert.True(reserved);
+        Assert.Equal(0, snapshot?.Used);
+        Assert.Contains("db.client.connection.count", metrics);
+        Assert.Contains("db.client.connection.max", metrics);
+        Assert.Contains("db.client.connection.wait_time", metrics);
+    }
+
+    [Fact]
+    public async Task ShouldKeepPoolUsableGivenThrowingMetricListenerWhenWaiterWakes()
+    {
+        // Arrange
+        var cancellationToken = TestContext.Current.CancellationToken;
+        CassieConnectionPool pool = new(1, TimeSpan.Zero, TimeSpan.Zero, TimeProvider.System);
+        var poolName = CassiePoolDiagnostics.Register(pool);
+        using MeterListener listener = new();
+        listener.InstrumentPublished = static (instrument, attached) =>
+        {
+            if (instrument.Name == "db.client.connection.wait_time" && instrument.Meter.Name == CassieDiagnostics.Name)
+            {
+                attached.EnableMeasurementEvents(instrument);
+            }
+        };
+        listener.SetMeasurementEventCallback<double>((_, _, tags, _) =>
+        {
+            foreach (var tag in tags)
+            {
+                if (Equals(tag.Value, poolName))
+                {
+                    throw new InvalidOperationException("fixture metric listener failure");
+                }
+            }
+        });
+        listener.Start();
+        _ = await pool.RentAsync(false, cancellationToken);
+        var waiting = pool.RentAsync(false, cancellationToken);
+
+        // Act
+        pool.ReleaseReservedSlot(connecting: true);
+        var (_, reserved) = await waiting;
+        pool.ReleaseReservedSlot(connecting: true);
+        await pool.ClearAsync();
+
+        // Assert
+        Assert.True(reserved);
+    }
+
+    [Theory]
+    [InlineData("CREATE TABLE IF NOT EXISTS ledger.entries (id int)", "CREATE TABLE ledger.entries", "ledger.entries")]
+    [InlineData("/* read */ SELECT trim(BOTH 'x' FROM name) FROM ledger.entries", "SELECT ledger.entries", "ledger.entries")]
+    [InlineData("SELECT * FROM foo JOIN bar ON foo.id = bar.id", "SELECT", null)]
+    [InlineData("SELECT * FROM ledger.entries ORDER BY id, name", "SELECT ledger.entries", "ledger.entries")]
+    [InlineData("SELECT * FROM GRAPH_TABLE (ledger.links MATCH (a) COLUMNS (a.id AS id))", "GRAPH_TABLE ledger.links", "ledger.links")]
+    public void ShouldDescribeOnlyOneVerifiedRelationGivenSqlShapeWhenQueryIsObserved(
+        string sql,
+        string displayName,
+        string? relation
+    )
+    {
+        // Arrange
+        using Activity parent = new("fixture");
+        _ = parent.SetIdFormat(ActivityIdFormat.W3C).Start();
+        Activity? query = null;
+        using ActivityListener listener = new()
+        {
+            ShouldListenTo = static source => source.Name == CassieDiagnostics.Name,
+            Sample = SampleActivity,
+            ActivityStopped = activity =>
+            {
+                if (activity.ParentSpanId == parent.SpanId)
+                {
+                    query = activity;
+                }
+            }
+        };
+        ActivitySource.AddActivityListener(listener);
+
+        // Act
+        using (var operation = CassieDiagnostics.StartOperation("query"))
+        {
+            operation.SetQueryDetails(sql, "localhost", 5432);
+            operation.Fail(new CassieException("constraint check", "23505"));
+            operation.Fail(new TimeoutException("reader cleanup"));
+        }
+
+        // Assert
+        Assert.NotNull(query);
+        Assert.Equal(displayName, query.DisplayName);
+        Assert.Equal(relation, query.GetTagItem("db.collection.name"));
+        Assert.Equal(displayName, query.GetTagItem("db.query.summary"));
+        Assert.Equal("23505", query.GetTagItem("db.response.status_code"));
+        Assert.Equal("23505", query.GetTagItem("error.type"));
+        Assert.Null(query.GetTagItem("db.query.text"));
+    }
+
     [Fact]
     public async Task ShouldEmitSanitizedActivitiesAndLowCardinalityMetricsGivenProviderOperationsWhenObserved()
     {
@@ -156,7 +361,9 @@ public sealed class DiagnosticsContractTests
         Assert.DoesNotContain("SELECT 1", diagnostics, StringComparison.Ordinal);
         Assert.DoesNotContain("COPY ledger", diagnostics, StringComparison.Ordinal);
         Assert.DoesNotContain("secret-value", diagnostics, StringComparison.Ordinal);
-        Assert.DoesNotContain("ledger", diagnostics, StringComparison.Ordinal);
+        Assert.DoesNotContain("db.collection.name=ledger", diagnostics, StringComparison.Ordinal);
+        Assert.Contains("db.namespace=ledger", diagnostics, StringComparison.Ordinal);
+        Assert.Contains("db.response.returned_rows=1", diagnostics, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -257,6 +464,61 @@ public sealed class DiagnosticsContractTests
         var bytes = new byte[4];
         BinaryPrimitives.WriteInt32BigEndian(bytes, value);
         return bytes;
+    }
+
+    private static async Task<string> ServeTracedQueryAsync(NetworkStream stream, bool capability, bool extended)
+    {
+        await ReadStartupAsync(stream);
+        await WriteFrameAsync(stream, (byte)'R', Int32(0));
+
+        if (capability)
+        {
+            await WriteFrameAsync(stream, (byte)'S', "cassie_traceparent\u00001\0"u8.ToArray());
+        }
+
+        await WriteFrameAsync(stream, (byte)'Z', [(byte)'I']);
+        var (tag, payload) = await ReadFrontendFrameAsync(stream);
+        string carrier;
+
+        if (extended)
+        {
+            Assert.Equal((byte)'P', tag);
+            await WriteFrameAsync(stream, (byte)'1', []);
+            (tag, payload) = await ReadFrontendFrameAsync(stream);
+            carrier = string.Empty;
+
+            if (tag == (byte)'P')
+            {
+                carrier = Encoding.UTF8.GetString(payload);
+                await WriteFrameAsync(stream, (byte)'1', []);
+                (tag, _) = await ReadFrontendFrameAsync(stream);
+            }
+
+
+            Assert.Equal((byte)'B', tag);
+            Assert.Equal((byte)'D', (await ReadFrontendFrameAsync(stream)).Tag);
+            Assert.Equal((byte)'E', (await ReadFrontendFrameAsync(stream)).Tag);
+            Assert.Equal((byte)'H', (await ReadFrontendFrameAsync(stream)).Tag);
+            await WriteFrameAsync(stream, (byte)'2', []);
+        }
+        else
+        {
+            Assert.Equal((byte)'Q', tag);
+            carrier = CString(payload);
+        }
+
+
+        await WriteFrameAsync(stream, (byte)'T', RowDescription("value", 23, 4));
+        await WriteFrameAsync(stream, (byte)'D', DataRow("7"u8.ToArray()));
+        await WriteFrameAsync(stream, (byte)'C', CStringBytes("SELECT 1"));
+
+        if (extended)
+        {
+            Assert.Equal((byte)'S', (await ReadFrontendFrameAsync(stream)).Tag);
+        }
+
+        await WriteFrameAsync(stream, (byte)'Z', [(byte)'I']);
+        return carrier;
     }
 
     private static async Task ReadStartupAsync(NetworkStream stream)

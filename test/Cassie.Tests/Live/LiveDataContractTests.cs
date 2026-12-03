@@ -112,6 +112,41 @@ public sealed class LiveDataContractTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task ShouldRoundTripRowsGivenBinaryCopyStreamWhenExportedAndReimported()
+    {
+        // Arrange
+        var cancellationToken = TestContext.Current.CancellationToken;
+        await _live.CreateProbeTableAsync();
+        using var command = _live.CreateCommand();
+        command.CommandText = $"INSERT INTO {LiveSession.ProbeTable} VALUES (1, 'café'), (2, NULL)";
+        _ = await command.ExecuteNonQueryAsync(cancellationToken);
+        await using MemoryStream binary = new();
+
+        // Act
+        command.CommandText = $"COPY {LiveSession.ProbeTable} (id, label) TO STDOUT WITH (FORMAT BINARY)";
+        var exported = await command.CopyToAsync(binary, cancellationToken);
+        command.CommandText = $"DELETE FROM {LiveSession.ProbeTable}";
+        _ = await command.ExecuteNonQueryAsync(cancellationToken);
+        binary.Position = 0;
+        command.CommandText = $"COPY {LiveSession.ProbeTable} (id, label) FROM STDIN WITH (FORMAT BINARY)";
+        var imported = await command.CopyFromAsync(binary, cancellationToken);
+        command.CommandText = $"SELECT id, label FROM {LiveSession.ProbeTable} ORDER BY id";
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+
+        // Assert
+        Assert.Equal(2, exported);
+        Assert.Equal(2, imported);
+        Assert.Equal("PGCOPY\n"u8.ToArray(), binary.ToArray()[..7]);
+        Assert.True(await reader.ReadAsync(cancellationToken));
+        Assert.Equal(1, reader.GetInt32(0));
+        Assert.Equal("café", reader.GetString(1));
+        Assert.True(await reader.ReadAsync(cancellationToken));
+        Assert.Equal(2, reader.GetInt32(0));
+        Assert.True(await reader.IsDBNullAsync(1, cancellationToken));
+        Assert.False(await reader.ReadAsync(cancellationToken));
+    }
+
+    [Fact]
     public async Task ShouldStreamCsvGivenOrderedQueryWhenCopyToRuns()
     {
         // Arrange
@@ -161,6 +196,84 @@ public sealed class LiveDataContractTests : IAsyncLifetime
 
         // Assert
         Assert.Equal(Enumerable.Range(1, 260).Select(id => (id, 7)), rows);
+    }
+
+    [Fact]
+    public async Task ShouldKeepSnapshotGivenRepeatableReadWhenAnotherConnectionCommits()
+    {
+        // Arrange
+        var cancellationToken = TestContext.Current.CancellationToken;
+        await _live.CreateProbeTableAsync();
+        using var write = _live.CreateCommand();
+        write.CommandText = $"INSERT INTO {LiveSession.ProbeTable} VALUES (1, 'initial')";
+        _ = await write.ExecuteNonQueryAsync(cancellationToken);
+        await using CassieConnection writer = new() { ConnectionString = _live.ConnectionString };
+        await writer.OpenAsync(cancellationToken);
+        using var count = _live.CreateCommand();
+        count.CommandText = $"SELECT count(*) FROM {LiveSession.ProbeTable}";
+
+        // Act
+        await using var transaction =
+            await _live.Connection.BeginTransactionAsync(IsolationLevel.RepeatableRead, cancellationToken);
+        var before = await count.ExecuteScalarAsync(cancellationToken);
+        using var insert = _live.CreateCommand(writer);
+        insert.CommandText = $"INSERT INTO {LiveSession.ProbeTable} VALUES (2, 'concurrent')";
+        _ = await insert.ExecuteNonQueryAsync(cancellationToken);
+        var during = await count.ExecuteScalarAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        var after = await count.ExecuteScalarAsync(cancellationToken);
+
+        // Assert
+        Assert.Equal(1L, before);
+        Assert.Equal(1L, during);
+        Assert.Equal(2L, after);
+    }
+
+    [Fact]
+    public async Task ShouldReportAllAffectedRowsGivenPagedReturningWhenMutationCompletes()
+    {
+        // Arrange
+        var cancellationToken = TestContext.Current.CancellationToken;
+        await _live.CreateProbeTableAsync();
+        CassieConnectionStringBuilder settings = new(_live.ConnectionString) { FetchSize = 2 };
+        await using CassieConnection connection = new() { ConnectionString = settings.ConnectionString };
+        await connection.OpenAsync(cancellationToken);
+        using var command = _live.CreateCommand(connection);
+        command.CommandText =
+            $"INSERT INTO {LiveSession.ProbeTable} VALUES (1, @label), (2, @label) RETURNING id";
+        _ = command.Parameters.Add(new CassieParameter { ParameterName = "label", Value = "value" });
+
+        // Act
+        var affected = await command.ExecuteNonQueryAsync(cancellationToken);
+
+        // Assert
+        Assert.Equal(2, affected);
+    }
+
+    [Fact]
+    public async Task ShouldReadZeroColumnRowsGivenCurrentServerWhenExtendedQueryExecutes()
+    {
+        // Arrange
+        var cancellationToken = TestContext.Current.CancellationToken;
+        await _live.CreateProbeTableAsync();
+        using var command = _live.CreateCommand();
+        command.CommandText = $"INSERT INTO {LiveSession.ProbeTable} VALUES (1, 'first'), (2, 'second')";
+        _ = await command.ExecuteNonQueryAsync(cancellationToken);
+        command.CommandText = $"SELECT FROM {LiveSession.ProbeTable} WHERE id > @start";
+        _ = command.Parameters.Add(new CassieParameter { ParameterName = "start", Value = 0 });
+
+        // Act
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var seen = 0;
+
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            seen++;
+        }
+
+        // Assert
+        Assert.Equal(0, reader.FieldCount);
+        Assert.Equal(2, seen);
     }
 
     [Fact]
