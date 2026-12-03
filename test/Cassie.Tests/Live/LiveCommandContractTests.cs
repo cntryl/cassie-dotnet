@@ -22,6 +22,40 @@ public sealed class LiveCommandContractTests : IAsyncLifetime
         return _live.DisposeAsync();
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ShouldStreamBinaryAndTextGivenPgwireFormatsWhenSequentialReaderAdvances(bool binaryResults)
+    {
+        // Arrange
+        var token = TestContext.Current.CancellationToken;
+        await using var command = _live.CreateCommand();
+        command.BinaryResults = binaryResults;
+        command.CommandText = "SELECT @payload::bytea, @label::text, @number::int";
+        _ = command.Parameters.Add(new CassieParameter { ParameterName = "payload", Value = new byte[] { 1, 2, 3 } });
+        _ = command.Parameters.Add(new CassieParameter { ParameterName = "label", Value = "Aé漢" });
+        _ = command.Parameters.Add(new CassieParameter { ParameterName = "number", Value = 42 });
+        await using var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, token);
+        Assert.True(await reader.ReadAsync(token));
+
+        // Act
+        await using var bytes = reader.GetStream(0);
+        var first = new byte[1];
+        await bytes.ReadExactlyAsync(first, token);
+        using var text = reader.GetTextReader(1);
+        var chars = new char[2];
+        var charCount = await text.ReadBlockAsync(chars, token);
+        var number = await reader.GetFieldValueAsync<int>(2, token);
+
+        // Assert
+        Assert.False(bytes.CanSeek);
+        Assert.Equal(1, first[0]);
+        Assert.Equal(2, charCount);
+        Assert.Equal("Aé", new string(chars));
+        Assert.Equal(42, number);
+        Assert.False(await reader.ReadAsync(token));
+    }
+
     [Fact]
     public async Task ShouldRebindValueGivenServerPreparedCommandWhenParameterChanges()
     {

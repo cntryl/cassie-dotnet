@@ -11,6 +11,11 @@ internal interface IReaderSession
     CassieDateStyle? DateStyle { get; }
     int? VectorOid { get; }
     ILogger? Logger { get; }
+    SequentialDataRow? EnableSequentialAccess(Func<Exception, CancellationToken, Exception> onFailure)
+    {
+        return null;
+    }
+
     ValueTask<(byte Tag, byte[] Payload)> ReadFrameAsync(RowPayloadBuffer? rowBuffer, CancellationToken cancellationToken);
     ValueTask WritePortalPageAsync(ReadOnlyMemory<byte> frames, CancellationToken cancellationToken);
     Task WriteExtendedSyncAsync(CancellationToken cancellationToken);

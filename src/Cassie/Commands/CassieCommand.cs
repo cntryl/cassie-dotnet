@@ -315,6 +315,8 @@ public sealed class CassieCommand : DbCommand
             throw new InvalidOperationException("The command requires an open Cassie connection.");
         }
 
+        CommandBehaviorChecks.RequireSupportedKeyInfo(behavior);
+
         connection.ValidateCommandTransaction(DbTransaction);
         var operationScope = CassieDiagnostics.StartOperation("query");
 

@@ -292,6 +292,7 @@ public sealed class CassieBatch : DbBatch
             return SynchronousCall.Wait(ExecuteBatchReaderAsync(null, behavior, CancellationToken.None));
         }
 
+        CommandBehaviorChecks.RequireSupportedKeyInfo(behavior);
         // Connectionless: open the connection with blocking I/O, then run the whole call on this thread.
         var owned = _dataSource.OpenConnection();
         return owned.RunSynchronously(() => ExecuteBatchReaderAsync(owned, behavior, CancellationToken.None));
@@ -395,6 +396,8 @@ public sealed class CassieBatch : DbBatch
         {
             command.RecordsAffectedValue = 0;
         }
+
+        CommandBehaviorChecks.RequireSupportedKeyInfo(behavior);
 
         if ((behavior & CommandBehavior.SchemaOnly) != 0)
         {
