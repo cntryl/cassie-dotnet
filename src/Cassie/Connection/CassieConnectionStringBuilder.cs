@@ -12,7 +12,7 @@ public sealed class CassieConnectionStringBuilder : DbConnectionStringBuilder
         with(StringComparer.OrdinalIgnoreCase),
         "Host", "Port", "Database", "Username", "Password", "Timeout", "Application Name", "Options",
         "SSL Mode", "SSL Root Certificate", "Pooling", "Maximum Pool Size", "Fetch Size", "Command Timeout",
-        "Connection Idle Lifetime", "Connection Lifetime", "Protocol Version", "Trace Context"
+        "Connection Idle Lifetime", "Connection Lifetime", "Protocol Version", "Trace Context", "Include Query Text"
     ];
 
     /// <summary>Creates an empty connection string builder.</summary>
@@ -92,6 +92,13 @@ public sealed class CassieConnectionStringBuilder : DbConnectionStringBuilder
     {
         get => GetBoolean("Trace Context", false);
         set => this["Trace Context"] = value;
+    }
+
+    /// <summary>Gets or sets whether sampled spans include sanitized parameterized query text. Defaults to false.</summary>
+    public bool IncludeQueryText
+    {
+        get => GetBoolean("Include Query Text", false);
+        set => this["Include Query Text"] = value;
     }
 
     /// <summary>Gets or sets PostgreSQL-compatible startup options, such as <c>-c TimeZone=UTC</c>.</summary>

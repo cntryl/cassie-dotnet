@@ -157,9 +157,8 @@ public sealed class CassieCommand : DbCommand
         }
 
         connection.ValidateCommandTransaction(DbTransaction);
-        return CassieDiagnostics.ObserveAsync("copy.from",
-            () => connection.ExecuteCopyFromAsync(CommandText, source, CommandTimeout, cancellationToken),
-            connection.Logger);
+        return CassieDiagnostics.ObserveCopyAsync("copy.from", connection, CommandText,
+            () => connection.ExecuteCopyFromAsync(CommandText, source, CommandTimeout, cancellationToken));
     }
 
     /// <summary>Streams output from a Cassie <c>COPY ... TO STDOUT</c> command.</summary>
@@ -192,9 +191,8 @@ public sealed class CassieCommand : DbCommand
         }
 
         connection.ValidateCommandTransaction(DbTransaction);
-        return CassieDiagnostics.ObserveAsync("copy.to",
-            () => connection.ExecuteCopyToAsync(CommandText, destination, CommandTimeout, cancellationToken),
-            connection.Logger);
+        return CassieDiagnostics.ObserveCopyAsync("copy.to", connection, CommandText,
+            () => connection.ExecuteCopyToAsync(CommandText, destination, CommandTimeout, cancellationToken));
     }
 
     /// <inheritdoc />
@@ -324,12 +322,7 @@ public sealed class CassieCommand : DbCommand
         {
             var prepared = PrepareParameters();
 
-            if (operationScope.ShouldDescribeQuery)
-            {
-                CassieConnectionStringBuilder settings = [with(connection.ConnectionString)];
-                var database = string.IsNullOrEmpty(settings.Database) ? settings.Username : settings.Database;
-                operationScope.SetQueryDetails(prepared.Sql, settings.Host, settings.Port, database);
-            }
+            operationScope.SetCommandDetails(connection, prepared.Sql, prepared.ParameterNames.Count != 0);
 
             CassieConnection.ValidateSqlText(prepared.Sql);
             ParameterizedQueryBatch.ValidateParameterCount(prepared);

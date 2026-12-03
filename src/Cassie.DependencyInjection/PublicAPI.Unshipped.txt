@@ -1,1 +1,4 @@
 #nullable enable
+Cntryl.Cassie.DependencyInjection.CassieOpenTelemetryExtensions
+static Cntryl.Cassie.DependencyInjection.CassieOpenTelemetryExtensions.AddCassieInstrumentation(this OpenTelemetry.Metrics.MeterProviderBuilder! builder) -> OpenTelemetry.Metrics.MeterProviderBuilder!
+static Cntryl.Cassie.DependencyInjection.CassieOpenTelemetryExtensions.AddCassieInstrumentation(this OpenTelemetry.Trace.TracerProviderBuilder! builder) -> OpenTelemetry.Trace.TracerProviderBuilder!

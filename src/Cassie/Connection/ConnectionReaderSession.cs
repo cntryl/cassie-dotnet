@@ -7,7 +7,7 @@ namespace Cntryl.Cassie.Connection;
 
 /// <summary>Adapts a connection's borrowed query stream to the reader's session contract.</summary>
 internal sealed class ConnectionReaderSession(CassieConnection connection, PgSession session,
-    Action<byte>? readyForQuery = null) : IReaderSession
+    Action<byte>? readyForQuery = null, Action<byte, byte[]>? observeFrame = null) : IReaderSession
 {
     private readonly Guid _lease = connection.SessionIdentity;
     private readonly long _operation = connection.OperationSerial;
@@ -21,7 +21,18 @@ internal sealed class ConnectionReaderSession(CassieConnection connection, PgSes
 
     public ValueTask<(byte Tag, byte[] Payload)> ReadFrameAsync(RowPayloadBuffer? rowBuffer, CancellationToken cancellationToken)
     {
-        return PgFraming.ReadBackendFrameAsync(session.Stream, rowBuffer, cancellationToken);
+        var frame = PgFraming.ReadBackendFrameAsync(session.Stream, rowBuffer, cancellationToken);
+        return observeFrame is null ? frame : ObserveFrameAsync(frame, observeFrame);
+    }
+
+    private static async ValueTask<(byte Tag, byte[] Payload)> ObserveFrameAsync(
+        ValueTask<(byte Tag, byte[] Payload)> frame,
+        Action<byte, byte[]> observer
+    )
+    {
+        var reply = await frame.ConfigureAwait(false);
+        observer(reply.Tag, reply.Payload);
+        return reply;
     }
 
     public Task<bool> CancelCurrentQueryAsync()

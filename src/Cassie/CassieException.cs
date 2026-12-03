@@ -34,11 +34,31 @@ public sealed class CassieException(
     /// <summary>Gets the five-character SQLSTATE returned by Cassie, when available.</summary>
     public override string? SqlState { get; } = sqlState;
 
-    /// <summary>Gets whether retrying the operation, possibly on a new connection, may succeed.</summary>
-    public override bool IsTransient => SqlState is not null
-                                        && (SqlState.StartsWith("08", StringComparison.Ordinal)
-                                            || SqlState.StartsWith("53", StringComparison.Ordinal)
-                                            || SqlState is "40001" or "40P01" or "57P01" or "57P02" or "57P03");
+    /// <summary>Gets the SQLSTATE category for recovery decisions.</summary>
+    public CassieFailureKind Kind => SqlState switch
+    {
+        "08007" or "40003" or "58030" => CassieFailureKind.OutcomeUncertain,
+        "08P01" => CassieFailureKind.Protocol,
+        "40001" or "40P01" => CassieFailureKind.TransactionConflict,
+        "57014" => CassieFailureKind.Canceled,
+        "57P01" or "57P02" or "57P03" => CassieFailureKind.Connection,
+        { } state when state.StartsWith("08", StringComparison.Ordinal) => CassieFailureKind.Connection,
+        { } state when state.StartsWith("53", StringComparison.Ordinal) => CassieFailureKind.Capacity,
+        _ => CassieFailureKind.Other
+    };
+
+    /// <summary>Gets the dispatch or completion information available for this error.</summary>
+    public CassieFailureOutcome Outcome { get; private set; }
+
+    /// <summary>Gets whether the underlying fault may clear. This alone does not make replay safe.</summary>
+    public override bool IsTransient => Kind is CassieFailureKind.Connection or CassieFailureKind.Capacity
+        or CassieFailureKind.TransactionConflict;
+
+    internal CassieException SetOutcome(CassieFailureOutcome outcome)
+    {
+        Outcome = outcome;
+        return this;
+    }
 
     /// <summary>Gets the server error severity.</summary>
     public string? Severity { get; } = severity;

@@ -266,18 +266,24 @@ public sealed class DiagnosticsContractTests
             Assert.Equal("1,alpha\n", Encoding.UTF8.GetString(copiedData.ToArray()));
             await WriteFrameAsync(stream, (byte)'C', CStringBytes("COPY 1"));
             await WriteFrameAsync(stream, (byte)'Z', [(byte)'I']);
+            Assert.Equal("BEGIN ISOLATION LEVEL READ COMMITTED", CString((await ReadFrontendFrameAsync(stream)).Payload));
+            await WriteFrameAsync(stream, (byte)'C', CStringBytes("BEGIN"));
+            await WriteFrameAsync(stream, (byte)'Z', [(byte)'T']);
+            Assert.Equal("ROLLBACK", CString((await ReadFrontendFrameAsync(stream)).Payload));
+            await WriteFrameAsync(stream, (byte)'C', CStringBytes("ROLLBACK"));
+            await WriteFrameAsync(stream, (byte)'Z', [(byte)'I']);
             var (terminateTag, _) = await ReadFrontendFrameAsync(stream);
             Assert.Equal((byte)'X', terminateTag);
         }, TestContext.Current.CancellationToken);
 
-        ConcurrentQueue<(string Name, ActivityStatusCode Status, KeyValuePair<string, object?>[] Tags)> activities =
+        ConcurrentQueue<(string Name, string DisplayName, ActivityStatusCode Status, KeyValuePair<string, object?>[] Tags)> activities =
             new();
         using ActivityListener activityListener = new()
         {
             ShouldListenTo = static source => source.Name == CassieDiagnostics.Name,
             Sample = SampleActivity,
             ActivityStopped = activity =>
-                activities.Enqueue((activity.OperationName, activity.Status, activity.TagObjects.ToArray()))
+                activities.Enqueue((activity.OperationName, activity.DisplayName, activity.Status, activity.TagObjects.ToArray()))
         };
         ActivitySource.AddActivityListener(activityListener);
 
@@ -315,6 +321,11 @@ public sealed class DiagnosticsContractTests
             copyCommand.CommandText = "COPY ledger FROM STDIN WITH (FORMAT csv)";
             await using MemoryStream source = new("1,alpha\n"u8.ToArray());
             Assert.Equal(1, await copyCommand.CopyFromAsync(source, TestContext.Current.CancellationToken));
+        }
+
+        await using (var transaction = await connection.BeginTransactionAsync(TestContext.Current.CancellationToken))
+        {
+            await transaction.RollbackAsync(TestContext.Current.CancellationToken);
         }
 
         await connection.CloseAsync();
@@ -359,9 +370,15 @@ public sealed class DiagnosticsContractTests
                 .Concat(measurements.Select(measurement =>
                     $"{measurement.Name}:{measurement.Value}:{string.Join(',', measurement.Tags.Select(static tag => $"{tag.Key}={tag.Value}"))}")));
         Assert.DoesNotContain("SELECT 1", diagnostics, StringComparison.Ordinal);
-        Assert.DoesNotContain("COPY ledger", diagnostics, StringComparison.Ordinal);
+        Assert.Contains(activities, activity => activity.DisplayName == "COPY ledger"
+            && activity.Tags.Any(tag => tag.Key == "db.operation.name" && Equals(tag.Value, "COPY")));
+        Assert.Contains(activities, activity => activity.DisplayName == "BEGIN"
+            && activity.Tags.Any(tag => tag.Key == "cassie.transaction.isolation_level" && Equals(tag.Value, "read_committed")));
+        Assert.Contains(activities, activity => activity.DisplayName == "ROLLBACK"
+            && activity.Tags.Any(tag => tag.Key == "db.namespace" && Equals(tag.Value, "ledger")));
+        Assert.DoesNotContain("FROM STDIN", diagnostics, StringComparison.Ordinal);
         Assert.DoesNotContain("secret-value", diagnostics, StringComparison.Ordinal);
-        Assert.DoesNotContain("db.collection.name=ledger", diagnostics, StringComparison.Ordinal);
+        Assert.Contains("db.collection.name=ledger", diagnostics, StringComparison.Ordinal);
         Assert.Contains("db.namespace=ledger", diagnostics, StringComparison.Ordinal);
         Assert.Contains("db.response.returned_rows=1", diagnostics, StringComparison.Ordinal);
     }

@@ -3,7 +3,7 @@ using Cntryl.Cassie.Commands;
 namespace Cntryl.Cassie.Diagnostics;
 
 /// <summary>Derives a bounded SQL operation and an unambiguous relation from lexical tokens.</summary>
-internal readonly record struct SqlQuerySummary(string Operation, string? Collection)
+internal readonly record struct SqlQuerySummary(string Operation, string? Collection, string? Schema = null)
 {
     internal string DisplayName => Collection is null ? Operation : $"{Operation} {Collection}";
 
@@ -16,11 +16,12 @@ internal readonly record struct SqlQuerySummary(string Operation, string? Collec
         return operation switch
         {
             "SELECT" => ReadSelect(sql, tokens),
-            "INSERT" or "MERGE" => new(operation, AfterKeyword(sql, tokens, "INTO")),
-            "DELETE" => new(operation, AfterKeyword(sql, tokens, "FROM")),
-            "UPDATE" => new(operation, ReadNextName(sql, tokens)),
+            "INSERT" or "MERGE" => Describe(operation, AfterKeyword(sql, tokens, "INTO")),
+            "DELETE" => Describe(operation, AfterKeyword(sql, tokens, "FROM")),
+            "UPDATE" => Describe(operation, ReadNextName(sql, tokens)),
             "CREATE" or "ALTER" or "DROP" or "TRUNCATE" => ReadDdl(sql, tokens, operation),
-            "COPY" or "BEGIN" or "COMMIT" or "ROLLBACK" => new(operation, null),
+            "COPY" => Describe(operation, ReadNextName(sql, tokens)),
+            "BEGIN" or "COMMIT" or "ROLLBACK" => new(operation, null),
             _ => new("QUERY", null)
         };
     }
@@ -56,7 +57,7 @@ internal readonly record struct SqlQuerySummary(string Operation, string? Collec
             }
         }
 
-        return new(operation, ReadName(sql, tokens));
+        return Describe(operation, ReadName(sql, tokens));
     }
 
     private static SqlQuerySummary ReadSelect(string sql, IEnumerator<SqlToken> tokens)
@@ -83,7 +84,7 @@ internal readonly record struct SqlQuerySummary(string Operation, string? Collec
                 ? ReadNextName(sql, tokens)
                 : null;
             return graph is not null && IsKeyword(sql, tokens.Current, "MATCH")
-                ? new("GRAPH_TABLE", graph)
+                ? Describe("GRAPH_TABLE", graph)
                 : new("SELECT", null);
         }
 
@@ -114,7 +115,7 @@ internal readonly record struct SqlQuerySummary(string Operation, string? Collec
             depth = ChangeDepth(depth, text);
         } while (tokens.MoveNext());
 
-        return new("SELECT", relation);
+        return Describe("SELECT", relation);
     }
 
     private static bool EndsFromClause(string sql, SqlToken token)
@@ -135,28 +136,33 @@ internal readonly record struct SqlQuerySummary(string Operation, string? Collec
         };
     }
 
-    private static string? AfterKeyword(string sql, IEnumerator<SqlToken> tokens, string keyword)
+    private static (string Name, string? Schema)? AfterKeyword(string sql, IEnumerator<SqlToken> tokens, string keyword)
     {
         return tokens.MoveNext() && IsKeyword(sql, tokens.Current, keyword) ? ReadNextName(sql, tokens) : null;
     }
 
-    private static string? ReadNextName(string sql, IEnumerator<SqlToken> tokens)
+    private static (string Name, string? Schema)? ReadNextName(string sql, IEnumerator<SqlToken> tokens)
     {
         return tokens.MoveNext() ? ReadName(sql, tokens) : null;
     }
 
-    private static string? ReadName(string sql, IEnumerator<SqlToken> tokens)
+    private static (string Name, string? Schema)? ReadName(string sql, IEnumerator<SqlToken> tokens)
     {
         var first = Identifier(sql, tokens.Current);
 
         if (first is null || !tokens.MoveNext() || !Text(sql, tokens.Current).SequenceEqual("."))
         {
-            return first;
+            return first is null ? null : (first, null);
         }
 
         var second = tokens.MoveNext() ? Identifier(sql, tokens.Current) : null;
         _ = tokens.MoveNext();
-        return second is null ? null : $"{first}.{second}";
+        return second is null ? null : ($"{first}.{second}", first);
+    }
+
+    private static SqlQuerySummary Describe(string operation, (string Name, string? Schema)? relation)
+    {
+        return new SqlQuerySummary(operation, relation?.Name, relation?.Schema);
     }
 
     private static string? Identifier(string sql, SqlToken token)

@@ -42,47 +42,28 @@ public sealed partial class CassieConnection
         var query = Encoding.UTF8.GetBytes(sql + "\0");
         CommandBudget budget = new(0, Clock);
         long serial = 0;
-        CommandTag? completion = null;
-        var completionCount = 0;
-        var serverFailed = false;
-        var rolledBack = false;
+        var reply = new TransactionCompletionReply(sql);
 
         CassieDataReader CreateReader()
         {
             serial = _gate.Serial;
-            var readerSession = new ConnectionReaderSession(this, session, ValidateReady);
-            return new CassieDataReader(readerSession, budget, CommandBehavior.Default,
-                statementCompleted: tag =>
-                {
-                    completion = tag;
-                    completionCount++;
-                }, statementFailed: _ => serverFailed = true);
+            var readerSession = new ConnectionReaderSession(this, session, ValidateReady, reply.Observe);
+            return new CassieDataReader(readerSession, budget, CommandBehavior.Default);
         }
 
         void ValidateReady(byte status)
         {
             if (status == TransactionStatus.Idle)
             {
-                transaction.MarkCompleted();
+                transaction.MarkCompleted(reply.Outcome);
             }
 
-            // Error and cancellation handling still use the reader's recovery path.
-            if (serverFailed || cancellationToken.IsCancellationRequested)
+            if (reply.IsInvalid || (!reply.HasError &&
+                                    (status != TransactionStatus.Idle ||
+                                     reply.Outcome == CassieTransactionOutcome.Unconfirmed)))
             {
-                return;
+                throw RejectResponse();
             }
-
-            if (status == TransactionStatus.Idle && completionCount == 1 && completion is { } tag)
-            {
-                rolledBack = sql == "COMMIT" && tag.Matches("ROLLBACK");
-
-                if (rolledBack || tag.Matches(sql))
-                {
-                    return;
-                }
-            }
-
-            throw RejectResponse();
         }
 
         IOException RejectResponse()
@@ -101,9 +82,10 @@ public sealed partial class CassieConnection
                 throw RejectResponse();
             }
 
-            if (rolledBack)
+            if (sql == "COMMIT" && reply.Outcome == CassieTransactionOutcome.RolledBack)
             {
-                throw new CassieException("Cassie rolled back the transaction instead of committing it.");
+                throw new CassieException("Cassie rolled back the transaction instead of committing it.")
+                    .SetOutcome(CassieFailureOutcome.StatementFailed);
             }
         }
     }
@@ -141,7 +123,7 @@ public sealed partial class CassieConnection
                     return;
                 }
 
-                transaction.MarkCompleted();
+                transaction.MarkCompleted(CassieTransactionOutcome.RolledBack);
             }
 
             await FinishQueryAsync(session, serial, null, deadline, CancellationToken.None).ConfigureAwait(false);
@@ -248,7 +230,7 @@ public sealed partial class CassieConnection
         try
         {
             await CassieDiagnostics.ObserveTransactionAsync("BEGIN", effective,
-                () => ExecuteControlQueryAsync($"BEGIN ISOLATION LEVEL {level}", cancellationToken), Logger)
+                () => ExecuteControlQueryAsync($"BEGIN ISOLATION LEVEL {level}", cancellationToken), this)
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)

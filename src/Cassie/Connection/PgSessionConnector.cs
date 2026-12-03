@@ -118,7 +118,8 @@ internal static class PgSessionConnector
                     SessionMessages.ValidateNegotiatedVersion(payload, protocolVersion);
                     break;
                 case BackendMessage.ErrorResponse:
-                    throw redactStartupErrors ? ParseRedactedStartupError(payload) : ServerErrorParser.Parse(payload);
+                    throw redactStartupErrors ? ParseRedactedStartupError(payload) :
+                        ServerErrorParser.Parse(payload).SetOutcome(CassieFailureOutcome.RejectedBeforeDispatch);
                 case BackendMessage.ReadyForQuery:
                     if (!authenticated)
                     {
@@ -142,7 +143,7 @@ internal static class PgSessionConnector
     private static Exception ParseRedactedStartupError(byte[] payload)
     {
         return ServerErrorParser.HasSqlState(payload, "53300"u8)
-            ? new CassieException(RejectedStartup, "53300")
+            ? new CassieException(RejectedStartup, "53300").SetOutcome(CassieFailureOutcome.RejectedBeforeDispatch)
             : new IOException(RejectedStartup);
     }
 

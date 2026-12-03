@@ -91,8 +91,8 @@ public sealed partial class CassieConnection
 
         try
         {
-            return await CassieDiagnostics.ObserveAsync("copy.from",
-                () => ExecuteCopyFromOnLeaseAsync(sql, stream, DefaultCommandTimeout(), lease, cancellationToken), Logger)
+            return await CassieDiagnostics.ObserveCopyAsync("copy.from", this, sql,
+                () => ExecuteCopyFromOnLeaseAsync(sql, stream, DefaultCommandTimeout(), lease, cancellationToken))
                 .ConfigureAwait(false);
         }
         catch

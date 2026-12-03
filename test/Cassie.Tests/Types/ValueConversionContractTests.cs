@@ -11,25 +11,36 @@ namespace Cntryl.Cassie.Tests.Types;
 public sealed class ValueConversionContractTests
 {
     [Theory]
-    [InlineData("08006", true)]
-    [InlineData("08P01", true)]
-    [InlineData("40001", true)]
-    [InlineData("40P01", true)]
-    [InlineData("53300", true)]
-    [InlineData("57P01", true)]
-    [InlineData("23505", false)]
-    [InlineData("42601", false)]
-    [InlineData(null, false)]
-    public void ShouldClassifyTransienceGivenSqlStateWhenExceptionIsRead(string? sqlState, bool expected)
+    [InlineData("08006", CassieFailureKind.Connection, true)]
+    [InlineData("08007", CassieFailureKind.OutcomeUncertain, false)]
+    [InlineData("08P01", CassieFailureKind.Protocol, false)]
+    [InlineData("40001", CassieFailureKind.TransactionConflict, true)]
+    [InlineData("40P01", CassieFailureKind.TransactionConflict, true)]
+    [InlineData("40003", CassieFailureKind.OutcomeUncertain, false)]
+    [InlineData("53300", CassieFailureKind.Capacity, true)]
+    [InlineData("57014", CassieFailureKind.Canceled, false)]
+    [InlineData("57P01", CassieFailureKind.Connection, true)]
+    [InlineData("57P03", CassieFailureKind.Connection, true)]
+    [InlineData("58030", CassieFailureKind.OutcomeUncertain, false)]
+    [InlineData("23505", CassieFailureKind.Other, false)]
+    [InlineData("42601", CassieFailureKind.Other, false)]
+    [InlineData(null, CassieFailureKind.Other, false)]
+    public void ShouldClassifyTransienceGivenSqlStateWhenExceptionIsRead(
+        string? sqlState,
+        CassieFailureKind kind,
+        bool transient
+    )
     {
         // Arrange
         CassieException exception = new("failure", sqlState);
 
         // Act
-        var transient = exception.IsTransient;
+        var actual = exception.Kind;
 
         // Assert
-        Assert.Equal(expected, transient);
+        Assert.Equal(kind, actual);
+        Assert.Equal(transient, exception.IsTransient);
+        Assert.Equal(CassieFailureOutcome.Unspecified, exception.Outcome);
     }
 
     [Fact]
