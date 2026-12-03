@@ -174,10 +174,15 @@ points where callers most often depend on exact behavior.
   cancellation token, so a timeout or `Cancel` during a synchronous call closes
   the connection underneath it; the call then fails with the timeout or
   cancellation error.
-- **Rows are buffered and decoded on demand.** The reader parses frames from a
-  read buffer and decodes a column only when a getter asks for it. `GetInt16`,
-  `GetInt32`, `GetInt64`, `GetBoolean`, `GetDouble`, `GetFloat`, and `GetGuid` read
-  the matching column type without boxing.
+- **Reader buffering.** The default reader buffers a row and decodes fields on
+  demand. `CommandBehavior.SequentialAccess` consumes fields in order directly
+  from the connection. `GetStream` and `GetBytes` stream `bytea`. `GetTextReader`
+  and `GetChars` stream textual fields sent as UTF-8. `GetValue` materializes
+  the selected field, as does querying a text field's character count with
+  `GetChars` and a null buffer. After opening a text reader, use it for
+  the rest of that field. Advancing skips unread data and invalidates
+  older field streams. Canceling an in-progress field read can close the
+  physical connection to preserve wire synchronization.
 - **Column ordinals.** A getter called with an ordinal outside the result throws
   `IndexOutOfRangeException`, as ADO.NET specifies. Getters throw
   `InvalidOperationException` when the reader is closed or not positioned on a
@@ -198,9 +203,10 @@ points where callers most often depend on exact behavior.
 - **`RecordsAffected`** is -1 for statements that report no row count, and the sum
   of the counts otherwise.
 - **Not supported:** output parameters, XML parameters,
-  `System.Transactions` enlistment, and `CommandBehavior.SchemaOnly` for batches.
-  Unsupported operations throw `NotSupportedException` with a message naming the
-  feature.
+  `System.Transactions` enlistment, `CommandBehavior.KeyInfo`, and
+  `CommandBehavior.SchemaOnly` for batches. Cassie currently omits result column
+  origins on pgwire, so `KeyInfo` throws `NotSupportedException` before running
+  the command. Use the database catalogs when you need a table's key definitions.
 
 ## Batches
 

@@ -17,7 +17,7 @@ using Cntryl.Cassie.Types.Handlers;
 namespace Cntryl.Cassie.Data;
 
 /// <summary>Streams text- or binary-format rows returned by a Cassie query.</summary>
-public sealed class CassieDataReader : DbDataReader, IDbColumnSchemaGenerator
+public sealed partial class CassieDataReader : DbDataReader, IDbColumnSchemaGenerator
 {
     private const int BoolOid = 16;
     private const int Int8Oid = 20;
@@ -90,6 +90,7 @@ public sealed class CassieDataReader : DbDataReader, IDbColumnSchemaGenerator
         _portalPageFrames = portalPageFrames;
         _closeConnectionOnClose = (behavior & CommandBehavior.CloseConnection) != 0;
         _sequentialAccess = (behavior & CommandBehavior.SequentialAccess) != 0;
+        _sequentialRow = _sequentialAccess ? session.EnableSequentialAccess(SequentialFailure) : null;
         _singleRow = (behavior & CommandBehavior.SingleRow) != 0;
         _singleResult = (behavior & CommandBehavior.SingleResult) != 0;
     }
@@ -242,6 +243,7 @@ public sealed class CassieDataReader : DbDataReader, IDbColumnSchemaGenerator
                 return false;
             }
 
+            ReleaseFieldStreams();
             _rowPayload = null;
 
             if (_singleRow && _rowsReadCurrentResult > 0)
@@ -380,6 +382,7 @@ public sealed class CassieDataReader : DbDataReader, IDbColumnSchemaGenerator
 
             if (_singleResult)
             {
+                ReleaseFieldStreams();
                 await DrainToReadyAsync(cancellationToken, propagateServerError: true).ConfigureAwait(false);
                 ClearColumns();
                 _rowPayload = null;
@@ -552,6 +555,11 @@ public sealed class CassieDataReader : DbDataReader, IDbColumnSchemaGenerator
     /// <inheritdoc />
     public override long GetBytes(int ordinal, long dataOffset, byte[]? buffer, int bufferOffset, int length)
     {
+        if (_sequentialRow is not null && GetColumn(ordinal).TypeOid == ByteaOid)
+        {
+            return GetSequentialBytes(ordinal, dataOffset, buffer, bufferOffset, length);
+        }
+
         var value = GetValue(ordinal);
         return value is not byte[] bytes
             ? throw new InvalidCastException("The column is not bytea.")
@@ -561,6 +569,16 @@ public sealed class CassieDataReader : DbDataReader, IDbColumnSchemaGenerator
     /// <inheritdoc />
     public override Stream GetStream(int ordinal)
     {
+        if (_sequentialRow is not null && GetColumn(ordinal).TypeOid == ByteaOid)
+        {
+            var length = GetFieldLength(ordinal);
+
+            if (!_sequentialRow.IsMaterialized)
+            {
+                return OpenSequentialBinaryStream(ordinal, length);
+            }
+        }
+
         var value = GetValue(ordinal);
         return value is byte[] bytes
             ? new MemoryStream(bytes, false)
@@ -570,6 +588,18 @@ public sealed class CassieDataReader : DbDataReader, IDbColumnSchemaGenerator
     /// <inheritdoc />
     public override TextReader GetTextReader(int ordinal)
     {
+        if (_sequentialRow is not null && CanStreamText(ordinal))
+        {
+            var length = GetFieldLength(ordinal);
+
+            if (!_sequentialRow.IsMaterialized)
+            {
+                var reader = OpenSequentialTextReader(length);
+                _textReaderIssued = true;
+                return reader;
+            }
+        }
+
         var value = GetValue(ordinal);
         return value is string text
             ? new StringReader(text)
@@ -579,6 +609,18 @@ public sealed class CassieDataReader : DbDataReader, IDbColumnSchemaGenerator
     /// <inheritdoc />
     public override long GetChars(int ordinal, long dataOffset, char[]? buffer, int bufferOffset, int length)
     {
+        if (buffer is not null && _sequentialRow is not null && CanStreamText(ordinal))
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(dataOffset);
+            var destination = SequentialDestination(buffer, bufferOffset, length);
+            var fieldLength = GetFieldLength(ordinal);
+
+            if (!_sequentialRow.IsMaterialized && fieldLength >= 0)
+            {
+                return ReadSequentialChars(fieldLength, dataOffset, destination);
+            }
+        }
+
         return CopyFieldData(GetString(ordinal).ToCharArray(), dataOffset, buffer, bufferOffset, length);
     }
 
@@ -854,8 +896,21 @@ public sealed class CassieDataReader : DbDataReader, IDbColumnSchemaGenerator
     /// <summary>Validates access to a field of the current row and returns its byte length, or -1 for NULL.</summary>
     private int GetFieldLength(int ordinal)
     {
+        ValidateFieldPosition(ordinal);
+        return _sequentialRow is null
+            ? _fieldLengths[ordinal]
+            : RunSequential(ordinal, static (row, index) => row.MoveToAsync(index, CancellationToken.None));
+    }
+
+    private void ValidateFieldPosition(int ordinal)
+    {
         EnsureOpen();
         _ = GetColumn(ordinal);
+
+        if (_rowPayload is null)
+        {
+            throw new InvalidOperationException("The reader is not positioned on a row.");
+        }
 
         if (_sequentialAccess && ordinal < _lastSequentialOrdinal)
         {
@@ -863,11 +918,24 @@ public sealed class CassieDataReader : DbDataReader, IDbColumnSchemaGenerator
                 "Columns must be read in column order when SequentialAccess is enabled.");
         }
 
+        if (_sequentialRow is not null && ordinal > _lastSequentialOrdinal)
+        {
+            ReleaseFieldStreams();
+        }
 
         _lastSequentialOrdinal = Math.Max(_lastSequentialOrdinal, ordinal);
-        return _rowPayload is null
-            ? throw new InvalidOperationException("The reader is not positioned on a row.")
-            : _fieldLengths[ordinal];
+    }
+
+    private byte[] GetFieldPayload()
+    {
+        return _sequentialRow is null
+            ? _rowPayload!
+            : RunSequential(CancellationToken.None, static (row, token) => row.MaterializeAsync(token));
+    }
+
+    private int FieldOffset(int ordinal)
+    {
+        return _sequentialRow is null ? _fieldOffsets[ordinal] : 0;
     }
 
     /// <summary>Returns the field as a text string or binary byte array, decoding it on first access.</summary>
@@ -877,7 +945,7 @@ public sealed class CassieDataReader : DbDataReader, IDbColumnSchemaGenerator
         return length < 0
             ? null
             : _rawValues[ordinal] ??=
-                RowMessages.DecodeField(_rowPayload!, _fieldOffsets[ordinal], length, _formatCodes[ordinal]);
+                RowMessages.DecodeField(GetFieldPayload(), FieldOffset(ordinal), length, _formatCodes[ordinal]);
     }
 
     /// <summary>
@@ -896,7 +964,7 @@ public sealed class CassieDataReader : DbDataReader, IDbColumnSchemaGenerator
 
 
         var typeOid = _columns[ordinal].TypeOid;
-        ReadOnlySpan<byte> field = _rowPayload.AsSpan(_fieldOffsets[ordinal], length);
+        ReadOnlySpan<byte> field = GetFieldPayload().AsSpan(FieldOffset(ordinal), length);
 
         if (_formatCodes[ordinal] == 0)
         {
@@ -941,7 +1009,7 @@ public sealed class CassieDataReader : DbDataReader, IDbColumnSchemaGenerator
         var format = length < 0 ? (short)-1 : _formatCodes[ordinal];
         typeOid = _columns[ordinal].TypeOid;
         binary = format == 1;
-        field = format is 0 or 1 ? _rowPayload.AsSpan(_fieldOffsets[ordinal], length) : default;
+        field = format is 0 or 1 ? GetFieldPayload().AsSpan(FieldOffset(ordinal), length) : default;
         return format is 0 or 1;
     }
 
@@ -1292,6 +1360,8 @@ public sealed class CassieDataReader : DbDataReader, IDbColumnSchemaGenerator
 
     internal ValueTask StopCancellationAsync()
     {
+        ReleaseFieldStreams();
+        _sequentialRow?.Release();
         _rowPayload = null;
         _rowBuffer.Release();
         return _cancellation.DisposeAsync();
@@ -1620,7 +1690,17 @@ public sealed class CassieDataReader : DbDataReader, IDbColumnSchemaGenerator
     private void IndexDataRow(byte[] payload)
     {
         var fieldCount = _formatCodes.Length;
-        RowMessages.IndexDataRow(_rowBuffer.GetPayload(payload), _fieldOffsets.AsSpan(0, fieldCount), _fieldLengths.AsSpan(0, fieldCount));
+
+        if (_sequentialRow is null)
+        {
+            RowMessages.IndexDataRow(_rowBuffer.GetPayload(payload), _fieldOffsets.AsSpan(0, fieldCount), _fieldLengths.AsSpan(0, fieldCount));
+        }
+        else if (_sequentialRow.ColumnCount != fieldCount)
+        {
+            _session.AbortTransport();
+            throw new IOException("DataRow column count did not match RowDescription.");
+        }
+
         Array.Clear(_rawValues);
 
         if (_converted is not null)

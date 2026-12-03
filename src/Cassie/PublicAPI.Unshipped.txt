@@ -37,3 +37,5 @@ Cntryl.Cassie.Data.CassieTransactionOutcome.Active = 0 -> Cntryl.Cassie.Data.Cas
 Cntryl.Cassie.Data.CassieTransactionOutcome.Committed = 1 -> Cntryl.Cassie.Data.CassieTransactionOutcome
 Cntryl.Cassie.Data.CassieTransactionOutcome.RolledBack = 2 -> Cntryl.Cassie.Data.CassieTransactionOutcome
 Cntryl.Cassie.Data.CassieTransactionOutcome.Unconfirmed = 3 -> Cntryl.Cassie.Data.CassieTransactionOutcome
+override Cntryl.Cassie.Data.CassieDataReader.GetFieldValueAsync<T>(int ordinal, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task<T>!
+override Cntryl.Cassie.Data.CassieDataReader.IsDBNullAsync(int ordinal, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task<bool>!

@@ -9,6 +9,7 @@ namespace Cntryl.Cassie.Connection;
 internal sealed class ConnectionReaderSession(CassieConnection connection, PgSession session,
     Action<byte>? readyForQuery = null, Action<byte, byte[]>? observeFrame = null) : IReaderSession
 {
+    private SequentialDataRow? _sequentialRow;
     private readonly Guid _lease = connection.SessionIdentity;
     private readonly long _operation = connection.OperationSerial;
 
@@ -19,9 +20,16 @@ internal sealed class ConnectionReaderSession(CassieConnection connection, PgSes
     public int? VectorOid => session.VectorOid;
     public ILogger? Logger => connection.Logger;
 
+    public SequentialDataRow EnableSequentialAccess(Func<Exception, CancellationToken, Exception> onFailure)
+    {
+        return _sequentialRow ??= new SequentialDataRow(session.Stream, () => OwnsOperation, AbortTransport, onFailure);
+    }
+
     public ValueTask<(byte Tag, byte[] Payload)> ReadFrameAsync(RowPayloadBuffer? rowBuffer, CancellationToken cancellationToken)
     {
-        var frame = PgFraming.ReadBackendFrameAsync(session.Stream, rowBuffer, cancellationToken);
+        var frame = _sequentialRow is null
+            ? PgFraming.ReadBackendFrameAsync(session.Stream, rowBuffer, cancellationToken)
+            : PgFraming.ReadSequentialFrameAsync(session.Stream, _sequentialRow, cancellationToken);
         return observeFrame is null ? frame : ObserveFrameAsync(frame, observeFrame);
     }
 

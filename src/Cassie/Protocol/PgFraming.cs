@@ -55,18 +55,51 @@ internal static class PgFraming
         return ReadBackendFrameCoreAsync(stream, rowBuffer, cancellationToken);
     }
 
+    internal static async ValueTask<(byte Tag, byte[] Payload)> ReadSequentialFrameAsync(
+        Stream stream,
+        SequentialDataRow row,
+        CancellationToken cancellationToken
+    )
+    {
+        await row.DrainAsync(cancellationToken).ConfigureAwait(false);
+        var (tag, payloadLength) = await ReadFrameHeaderAsync(stream, cancellationToken).ConfigureAwait(false);
+
+        if (tag == BackendMessage.DataRow)
+        {
+            await row.BeginAsync(payloadLength, cancellationToken).ConfigureAwait(false);
+            return (tag, []);
+        }
+
+        var payload = new byte[payloadLength];
+        await stream.ReadExactlyAsync(payload, cancellationToken).ConfigureAwait(false);
+        return (tag, payload);
+    }
+
     private static async ValueTask<(byte Tag, byte[] Payload)> ReadBackendFrameCoreAsync(
         Stream stream,
         RowPayloadBuffer? rowBuffer,
         CancellationToken cancellationToken
     )
     {
+        var (tag, payloadLength) = await ReadFrameHeaderAsync(stream, cancellationToken).ConfigureAwait(false);
+        var payload = GetPayloadBuffer(tag, payloadLength, rowBuffer);
+        await stream.ReadExactlyAsync(payload.AsMemory(0, payloadLength), cancellationToken).ConfigureAwait(false);
+        return (tag, payload);
+    }
+
+    private static async ValueTask<(byte Tag, int PayloadLength)> ReadFrameHeaderAsync(Stream stream, CancellationToken cancellationToken)
+    {
+        if (stream is ReadBufferedStream buffered && buffered.Buffered.Length >= HeaderLength)
+        {
+            var start = buffered.Buffered;
+            var result = (start[0], ReadPayloadLength(start[1..]));
+            buffered.Consume(HeaderLength);
+            return result;
+        }
+
         var header = new byte[HeaderLength];
         await stream.ReadExactlyAsync(header, cancellationToken).ConfigureAwait(false);
-        var payloadLength = ReadPayloadLength(header.AsSpan(1));
-        var payload = GetPayloadBuffer(header[0], payloadLength, rowBuffer);
-        await stream.ReadExactlyAsync(payload.AsMemory(0, payloadLength), cancellationToken).ConfigureAwait(false);
-        return (header[0], payload);
+        return (header[0], ReadPayloadLength(header.AsSpan(1)));
     }
 
     private static byte[] GetPayloadBuffer(byte tag, int length, RowPayloadBuffer? rows)

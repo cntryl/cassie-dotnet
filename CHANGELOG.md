@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.1
+
+- Stream binary and text fields incrementally with `CommandBehavior.SequentialAccess`. Preserve cancellation and timeout handling during field reads.
+- Reject `CommandBehavior.KeyInfo` before dispatch because Cassie result columns lack origin metadata.
+
 ## 0.5.0
 
 - Add typed binary bulk copy from `IEnumerable<T>`, `IAsyncEnumerable<T>`, and `DataTable`.
