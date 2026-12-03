@@ -183,6 +183,53 @@ public sealed class ReaderBehaviorContractTests
     }
 
     [Fact]
+    public async Task ShouldObserveCallerCancellationGivenWithheldLineTailWhenReadingTextAsync()
+    {
+        // Arrange
+        var token = TestContext.Current.CancellationToken;
+        TaskCompletionSource releaseTail = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using ScriptedServer server = new(async session =>
+        {
+            Assert.Equal((byte)'Q', (await session.ReadFrameAsync()).Tag);
+            await session.WriteAsync((byte)'T', ColumnDescription(25));
+            await session.Stream.WriteAsync(PartialDataRow("unfinished"u8.ToArray(), 1));
+            await releaseTail.Task;
+            await session.Stream.WriteAsync("\n"u8.ToArray());
+            await session.WriteCommandCompleteAsync("SELECT 1");
+            await session.WriteReadyAsync();
+        });
+        await using DbConnection connection = new CassieConnection
+        {
+            ConnectionString = server.ConnectionString("Pooling=false;Command Timeout=0")
+        };
+        await connection.OpenAsync(token);
+        await using var command = connection.CreateCommand();
+        command.CommandText = "SELECT payload";
+        await using var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, token);
+        Assert.True(await reader.ReadAsync(token).WaitAsync(HangGuard, token));
+        using var field = reader.GetTextReader(0);
+        using CancellationTokenSource caller = new();
+        var waiting = field.ReadLineAsync(caller.Token).AsTask();
+
+        try
+        {
+            Assert.False(waiting.IsCompleted);
+
+            // Act
+            await caller.CancelAsync();
+            var failure = await Record.ExceptionAsync(() => waiting.WaitAsync(HangGuard, token));
+
+            // Assert
+            Assert.Equal(caller.Token, Assert.IsType<OperationCanceledException>(failure, exactMatch: false).CancellationToken);
+            Assert.Equal(ConnectionState.Closed, connection.State);
+        }
+        finally
+        {
+            releaseTail.SetResult();
+        }
+    }
+
+    [Fact]
     public async Task ShouldReportCommandTimeoutGivenSilentPeerWhenSequentialFieldReadStalls()
     {
         // Arrange

@@ -594,7 +594,9 @@ public sealed partial class CassieDataReader : DbDataReader, IDbColumnSchemaGene
 
             if (!_sequentialRow.IsMaterialized)
             {
-                return OpenSequentialTextReader(length);
+                var reader = OpenSequentialTextReader(length);
+                _textReaderIssued = true;
+                return reader;
             }
         }
 
@@ -615,7 +617,7 @@ public sealed partial class CassieDataReader : DbDataReader, IDbColumnSchemaGene
 
             if (!_sequentialRow.IsMaterialized && fieldLength >= 0)
             {
-                return OpenSequentialTextReader(fieldLength).ReadAt(dataOffset, destination);
+                return ReadSequentialChars(fieldLength, dataOffset, destination);
             }
         }
 
@@ -914,6 +916,11 @@ public sealed partial class CassieDataReader : DbDataReader, IDbColumnSchemaGene
         {
             throw new InvalidOperationException(
                 "Columns must be read in column order when SequentialAccess is enabled.");
+        }
+
+        if (_sequentialRow is not null && ordinal > _lastSequentialOrdinal)
+        {
+            ReleaseFieldStreams();
         }
 
         _lastSequentialOrdinal = Math.Max(_lastSequentialOrdinal, ordinal);

@@ -179,7 +179,8 @@ points where callers most often depend on exact behavior.
   from the connection. `GetStream` and `GetBytes` stream `bytea`. `GetTextReader`
   and `GetChars` stream textual fields sent as UTF-8. `GetValue` materializes
   the selected field, as does querying a text field's character count with
-  `GetChars` and a null buffer. Advancing skips unread data and invalidates
+  `GetChars` and a null buffer. After opening a text reader, use it for
+  the rest of that field. Advancing skips unread data and invalidates
   older field streams. Canceling an in-progress field read can close the
   physical connection to preserve wire synchronization.
 - **Column ordinals.** A getter called with an ordinal outside the result throws

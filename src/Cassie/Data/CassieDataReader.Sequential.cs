@@ -1,3 +1,4 @@
+using System.Text;
 using Cntryl.Cassie.Connection;
 using Cntryl.Cassie.Protocol;
 
@@ -8,7 +9,9 @@ public sealed partial class CassieDataReader
     private const int ByteaOid = 17;
     private readonly SequentialDataRow? _sequentialRow;
     private SequentialFieldStream? _fieldStream;
-    private SequentialFieldTextReader? _fieldTextReader;
+    private StreamReader? _fieldTextReader;
+    private long _charactersRead;
+    private bool _textReaderIssued;
 
     /// <inheritdoc />
     public override async Task<bool> IsDBNullAsync(int ordinal, CancellationToken cancellationToken)
@@ -120,7 +123,7 @@ public sealed partial class CassieDataReader
             : column.TypeOid is 18 or 19 or 25 or 114 or 1042 or 1043;
     }
 
-    private SequentialFieldTextReader OpenSequentialTextReader(int wireLength)
+    private StreamReader OpenSequentialTextReader(int wireLength)
     {
         if (wireLength < 0)
         {
@@ -128,7 +131,39 @@ public sealed partial class CassieDataReader
         }
 
         var stream = OpenFieldStream(wireLength, hex: false);
-        return _fieldTextReader ??= new SequentialFieldTextReader(stream);
+        return _fieldTextReader ??= new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: false);
+    }
+
+    private long ReadSequentialChars(int wireLength, long offset, Span<char> destination)
+    {
+        if (_textReaderIssued)
+        {
+            throw new InvalidOperationException("Use the text reader to continue reading this sequential field.");
+        }
+
+        if (offset < _charactersRead)
+        {
+            throw new InvalidOperationException("A sequential field cannot be read at an earlier character offset.");
+        }
+
+        var reader = OpenSequentialTextReader(wireLength);
+        Span<char> skipped = stackalloc char[256];
+
+        while (_charactersRead < offset)
+        {
+            var read = reader.Read(skipped[..(int)Math.Min(offset - _charactersRead, skipped.Length)]);
+
+            if (read == 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(offset));
+            }
+
+            _charactersRead += read;
+        }
+
+        var count = reader.ReadBlock(destination);
+        _charactersRead += count;
+        return count;
     }
 
     private SequentialFieldStream OpenFieldStream(int length, bool hex)
@@ -151,6 +186,8 @@ public sealed partial class CassieDataReader
         _fieldTextReader = null;
         _fieldStream?.Dispose();
         _fieldStream = null;
+        _charactersRead = 0;
+        _textReaderIssued = false;
     }
 
     private static Span<T> SequentialDestination<T>(T[] buffer, int offset, int length)
