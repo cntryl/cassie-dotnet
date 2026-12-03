@@ -22,10 +22,10 @@ public sealed class OpenTelemetryContractTests
         List<Metric> metrics = [];
         using var meter = Sdk.CreateMeterProviderBuilder().AddCassieInstrumentation()
             .AddInMemoryExporter(metrics).Build();
-        using var tracer = Sdk.CreateTracerProviderBuilder().SetSampler(new AlwaysOnSampler()).AddCassieInstrumentation()
-            .AddInMemoryExporter(spans).Build();
         using Activity parent = new("otel-contract");
         _ = parent.SetIdFormat(ActivityIdFormat.W3C).Start();
+        using var tracer = Sdk.CreateTracerProviderBuilder().SetSampler(new TraceSampler(parent.TraceId))
+            .AddCassieInstrumentation().AddInMemoryExporter(spans).Build();
         using ScriptedServer server = new(async session =>
         {
             for (var attempt = 0; attempt < 2; attempt++)
@@ -75,6 +75,7 @@ public sealed class OpenTelemetryContractTests
         Assert.Equal(1, await command.ExecuteScalarAsync(token));
         _ = await Assert.ThrowsAsync<CassieException>(() => command.ExecuteScalarAsync(token));
         Assert.True(meter.ForceFlush());
+        meter.Dispose();
         tracer.Dispose();
 
         // Assert
@@ -108,5 +109,15 @@ public sealed class OpenTelemetryContractTests
         Assert.Equal("42P01", queries[1].GetTagItem("db.response.status_code"));
         Assert.Equal("42P01", queries[1].GetTagItem("error.type"));
         Assert.Contains(metrics, metric => metric.Name == "db.client.operation.duration" && metric.Unit == "s");
+    }
+
+    private sealed class TraceSampler(ActivityTraceId traceId) : Sampler
+    {
+        public override SamplingResult ShouldSample(in SamplingParameters samplingParameters)
+        {
+            return new SamplingResult(samplingParameters.TraceId == traceId
+                ? SamplingDecision.RecordAndSample
+                : SamplingDecision.Drop);
+        }
     }
 }
