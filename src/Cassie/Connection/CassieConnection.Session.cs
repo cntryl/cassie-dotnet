@@ -1,3 +1,4 @@
+using Cntryl.Cassie.Data;
 using System.Data;
 using Cntryl.Cassie.Protocol;
 
@@ -97,7 +98,7 @@ public sealed partial class CassieConnection
                 return;
             }
 
-            ActiveTransaction?.MarkCompleted();
+            ActiveTransaction?.MarkCompleted(CassieTransactionOutcome.Unconfirmed);
             _gate.End();
             _pendingQueryCancel = null;
 

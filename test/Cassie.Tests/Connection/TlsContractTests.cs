@@ -181,6 +181,8 @@ public sealed class TlsContractTests
 
         // Assert
         Assert.Equal("53300", error.SqlState);
+        Assert.Equal(CassieFailureKind.Capacity, error.Kind);
+        Assert.Equal(CassieFailureOutcome.RejectedBeforeDispatch, error.Outcome);
         Assert.True(error.IsTransient);
         Assert.Equal(callback ? null : "server error detail", error.Detail);
         Assert.Equal(callback ? "Cassie rejected the connection during startup." : "server error message", error.Message);

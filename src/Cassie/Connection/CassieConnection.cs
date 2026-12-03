@@ -4,6 +4,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Net.Sockets;
 using System.Text;
 using Cntryl.Cassie.Commands;
+using Cntryl.Cassie.Data;
 using Cntryl.Cassie.Diagnostics;
 using Cntryl.Cassie.Protocol;
 using Microsoft.Extensions.Logging;
@@ -269,6 +270,7 @@ public sealed partial class CassieConnection(TimeProvider timeProvider) : DbConn
         var settings = ValidateSettings();
         _portalPageFrames = ExtendedQueryMessages.ExecutePageFrames(settings.FetchSize);
         _traceContext = settings.TraceContext;
+        _ = settings.IncludeQueryText;
         CassieConnectionPool? pool = null;
         string? poolKey = null;
 
@@ -542,7 +544,7 @@ public sealed partial class CassieConnection(TimeProvider timeProvider) : DbConn
                     return;
                 }
 
-                ActiveTransaction?.MarkCompleted();
+                ActiveTransaction?.MarkCompleted(CassieTransactionOutcome.RolledBack);
                 _gate.End();
                 _session = null;
                 _pool = null;
@@ -577,7 +579,8 @@ public sealed partial class CassieConnection(TimeProvider timeProvider) : DbConn
 
             switch (tag)
             {
-                case BackendMessage.CommandComplete when !acknowledged && CommandTag.FromPayload(payload).Matches(sql):
+                case BackendMessage.CommandComplete when !acknowledged && payload.Length == sql.Length + 1 &&
+                                                         payload[^1] == 0 && CommandTag.FromPayload(payload).Matches(sql):
                     ObserveCommandComplete(session, new CommandTag(sql));
                     acknowledged = true;
                     break;

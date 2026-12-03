@@ -9,6 +9,7 @@ internal static class ServerErrorParser
     public static bool HasSqlState(ReadOnlySpan<byte> payload, ReadOnlySpan<byte> expected)
     {
         var matches = false;
+        var hasSqlState = false;
 
         while (!payload.IsEmpty && payload[0] != 0)
         {
@@ -24,6 +25,12 @@ internal static class ServerErrorParser
 
             if (tag == (byte)'C')
             {
+                if (hasSqlState)
+                {
+                    return false;
+                }
+
+                hasSqlState = true;
                 matches = payload[..end].SequenceEqual(expected);
             }
 
@@ -31,7 +38,7 @@ internal static class ServerErrorParser
             payload = payload[(end + 1)..];
         }
 
-        return !payload.IsEmpty && matches;
+        return payload.Length == 1 && matches;
     }
 
     public static CassieException Parse(byte[] payload)
@@ -43,11 +50,22 @@ internal static class ServerErrorParser
         while (offset < payload.Length && payload[offset] != 0)
         {
             var field = payload[offset++];
+
+            if (field == (byte)'C' && fields.ContainsKey(field))
+            {
+                throw new IOException("Cassie returned multiple SQLSTATE fields in one error response.");
+            }
+
             fields[field] = PgPayload.ReadCString(payload, ref offset);
         }
 
 
-        return new CassieException(
+        if (offset != payload.Length - 1)
+        {
+            throw new IOException("Cassie returned an invalid error response terminator.");
+        }
+
+        CassieException error = new(
             fields.GetValueOrDefault((byte)'M') ?? FallbackMessage,
             fields.GetValueOrDefault((byte)'C'),
             severity: fields.GetValueOrDefault((byte)'V') ?? fields.GetValueOrDefault((byte)'S'),
@@ -61,5 +79,7 @@ internal static class ServerErrorParser
             file: fields.GetValueOrDefault((byte)'F'),
             line: fields.GetValueOrDefault((byte)'L'),
             routine: fields.GetValueOrDefault((byte)'R'));
+        return error.SetOutcome(error.Kind is CassieFailureKind.OutcomeUncertain or CassieFailureKind.Connection
+            or CassieFailureKind.Protocol ? CassieFailureOutcome.Unconfirmed : CassieFailureOutcome.StatementFailed);
     }
 }

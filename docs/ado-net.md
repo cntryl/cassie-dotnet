@@ -56,6 +56,7 @@ allowed range, fails when the connection opens rather than being ignored.
 | `Options` | empty | Startup options, such as `-c TimeZone=UTC`. |
 | `Protocol Version` | `3.0` | Requires pgwire 3.0 or 3.2. With a server that supports 3.2, selecting it enables the server's longer cancellation keys. An explicit request for 3.2 fails if the server selects a lower version. |
 | `Trace Context` | `false` | Propagates W3C trace context on supported query paths. |
+| `Include Query Text` | `false` | Adds sanitized SQL text to sampled spans for individual parameterized commands. |
 | `Pooling` | `true` | Whether physical connections are pooled. |
 | `Maximum Pool Size` | `100` | Physical connections per pool, 1 to 1000. |
 | `Connection Idle Lifetime` | `300` | Seconds an idle pooled session is kept; 0 disables the limit. |
@@ -126,10 +127,41 @@ durability fence. Keep projection writes and their Cassie checkpoint in the
 same transaction. Recover from the stored checkpoint and retain the upstream
 events needed to replay after recovery. [Cassie write recovery contract](https://github.com/cntryl/cassie/blob/main/docs/sql-replayable-transaction-contract.md#durability-and-recovery)
 
-`IsTransient` describes a fault category. Application retry decisions also
-depend on whether the request was dispatched and whether replay is safe. If a
-connection closes before commit is confirmed, reconcile using application
-state or an idempotency key before repeating the transaction.
+### Recovering from failed writes
+
+Use `CassieException.Kind` for the SQLSTATE category and
+`CassieException.Outcome` for the dispatch or completion evidence.
+`IsTransient` indicates a fault that may clear. Replay depends on the outcome
+and your application's idempotency.
+
+| Evidence | Recovery |
+| --- | --- |
+| `RejectedBeforeDispatch` during startup, such as capacity SQLSTATE `53300` | Apply a bounded backoff before opening a connection again. This connection dispatched no SQL. |
+| `StatementFailed` with `40001` or `40P01` | Roll back any remaining transaction, then retry the entire unit of work from a fresh view if its external effects permit replay. |
+| Cancellation, `57014`, or a timeout | Honor the caller's cancellation or deadline. Check the transaction outcome and roll back an active failed transaction before reusing it. A synchronized, acknowledged session can be reused. |
+| Protocol violation `08P01` | Diagnose the protocol error. Confirm any preceding writes before retrying. |
+| `Unconfirmed`, including `08007`, `40003`, or storage failure `58030` | Reconcile with application state before resubmitting writes. Storage recovery may be required before reads can establish what happened. |
+
+After `CommitAsync` or `RollbackAsync` throws, check
+`CassieTransaction.Outcome` on the existing transaction object:
+
+- `Active` means the transaction is still associated with the connection.
+  A token canceled before sending COMMIT leaves the transaction active.
+- `Committed` requires Cassie's COMMIT tag and idle ReadyForQuery. A caller
+  cancellation may still be reported if it races this acknowledgement.
+- `RolledBack` means rollback was acknowledged, or Cassie rejected the commit
+  with a transaction conflict and returned to idle.
+- `Unconfirmed` means the driver lacks enough evidence. Losing the session
+  after sending COMMIT can leave the write durable even when the call throws
+  an I/O or cancellation exception. A COMMIT tag without idle ReadyForQuery
+  is also unconfirmed.
+
+For a projector, use a fresh connection after recovery and read the checkpoint
+that was written in the same transaction as the projection. If the checkpoint
+already covers the attempted events, advance from that position. Otherwise,
+resume from the durable checkpoint. Use the equivalent idempotency record for
+other writes. A lost reply from an autocommit write also requires reconciliation
+when its dispatch is uncertain. The driver performs no automatic write replay.
 
 ## Contract details
 
@@ -229,11 +261,12 @@ The provider reports through the standard .NET diagnostics types, all named
 `Cntryl.Cassie` (`CassieDiagnostics.Name`).
 
 - **Tracing.** `CassieDiagnostics.ActivitySource` starts a client activity named
-  `cassie.<operation>` for connection, batch, and COPY operations. SQL operations use
+  `cassie.<operation>` for connection and batch operations. SQL operations use
   `<operation> <collection>` where the collection can be inferred safely, for example
   `SELECT ledger`. Activities carry `db.system.name=cassie`, `db.operation.name`,
   `db.collection.name`, a structural `db.query.summary`, the database namespace,
-  and server address and port where available. Query spans include the number
+  and server address and port where available. The namespace includes the
+  schema when one is explicit in a single relation. Query spans include the number
   of received rows. Failed operations record the SQLSTATE when available
   and use it as the error type.
   Transaction begin, commit, and rollback spans include the effective isolation
@@ -249,11 +282,19 @@ The provider reports through the standard .NET diagnostics types, all named
   `CassieDataSource.LoggerFactory` to receive connection opened and closed events
   at Information and operation failures at Warning.
 
-SQL text, parameter values, credentials, and server error details are never
-written to activities, metrics, or logs.
+Parameter values, credentials, and server error details are excluded from
+activities, metrics, and logs. Span attributes and summaries can contain
+database, schema, table, and graph identifiers. SQL text is off by default.
+`Include Query Text=true` enables `db.query.text` for individual commands that
+use bound parameters. The provider replaces placeholders and SQL literals
+with `?`, removes comments, masks quoted identifiers in the text, and omits
+text it cannot sanitize safely. Keep sensitive data in parameters and use
+static identifiers. Query text is only a span attribute.
 
-With OpenTelemetry, register `CassieDiagnostics.Name` with the tracer builder's
-`AddSource` and the meter builder's `AddMeter`. Enable `Trace Context=true` to
+Use `AddCassieInstrumentation()` on the tracer and meter builders with
+[Cntryl.Cassie.DependencyInjection](../src/Cassie.DependencyInjection/README.md).
+For direct registration, pass `CassieDiagnostics.Name` to `AddSource` and
+`AddMeter`. Enable `Trace Context=true` to
 join the server span to the current W3C trace. Standalone Simple Query uses a
 leading trace comment. Extended execution sends its parent only when Cassie
 announces support for the prepared-query carrier at startup. Each command in

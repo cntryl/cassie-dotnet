@@ -51,6 +51,22 @@ internal static class SqlLexicalTraversal
                 index = end < 0 ? sql.Length : end + delimiter.Length;
                 kind = SqlTokenKind.Literal;
             }
+            else if (current == '$' && char.IsAsciiDigit(next))
+            {
+                index += 2;
+
+                while (index < sql.Length && char.IsAsciiDigit(sql[index]))
+                {
+                    index++;
+                }
+
+                kind = SqlTokenKind.PositionalParameter;
+            }
+            else if (char.IsAsciiDigit(current) || (current == '.' && char.IsAsciiDigit(next)))
+            {
+                SkipNumericLiteral(sql, ref index);
+                kind = SqlTokenKind.Literal;
+            }
             else if ((current == '@' || current == '<') && next == '@')
             {
                 index += 2;
@@ -154,6 +170,18 @@ internal static class SqlLexicalTraversal
                 index++;
             }
             else if (current == '\\' && escapes && index < sql.Length)
+            {
+                index++;
+            }
+        }
+    }
+
+    private static void SkipNumericLiteral(string sql, ref int index)
+    {
+        // Consume numeric suffixes and base prefixes as part of the same token.
+        while (index < sql.Length && (char.IsAsciiLetterOrDigit(sql[index]) || sql[index] is '.' or '_'))
+        {
+            if (sql[index++] is 'e' or 'E' && index < sql.Length && sql[index] is '+' or '-')
             {
                 index++;
             }

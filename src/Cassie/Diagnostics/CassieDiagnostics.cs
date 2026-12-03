@@ -1,12 +1,13 @@
 using System.Data;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
+using Cntryl.Cassie.Connection;
 using Microsoft.Extensions.Logging;
 
 namespace Cntryl.Cassie.Diagnostics;
 
 /// <summary>OpenTelemetry-compatible diagnostics for Cassie provider operations.</summary>
-/// <remarks>Instrumentation records operation names and outcomes. It never records SQL, parameter values, or credentials.</remarks>
+/// <remarks>Instrumentation records operation names and outcomes. Sanitized SQL text requires an explicit opt-in.</remarks>
 public static class CassieDiagnostics
 {
     /// <summary>The name of the provider activity source.</summary>
@@ -31,17 +32,23 @@ public static class CassieDiagnostics
         return new OperationScope(operation);
     }
 
-    internal static async Task<T> ObserveAsync<T>(string operation, Func<Task<T>> action, ILogger? logger = null)
+    internal static async Task<int> ObserveCopyAsync(
+        string operation,
+        CassieConnection connection,
+        string sql,
+        Func<Task<int>> action
+    )
     {
         using var scope = StartOperation(operation);
 
         try
         {
+            scope.SetCommandDetails(connection, sql);
             return await action().ConfigureAwait(false);
         }
         catch (Exception exception)
         {
-            scope.Fail(exception, logger);
+            scope.Fail(exception, connection.Logger);
             throw;
         }
     }
@@ -50,7 +57,7 @@ public static class CassieDiagnostics
         string command,
         IsolationLevel isolation,
         Func<Task> action,
-        ILogger? logger
+        CassieConnection connection
     )
     {
         var span = command switch
@@ -59,21 +66,23 @@ public static class CassieDiagnostics
             "COMMIT" => "transaction.commit",
             _ => "transaction.rollback"
         };
-        return ObserveAsync(span, action, logger, command, isolation);
+        return ObserveAsync(span, action, connection.Logger, connection, command, isolation);
     }
 
     internal static async Task ObserveAsync(
         string operation,
         Func<Task> action,
         ILogger? logger = null,
+        CassieConnection? connection = null,
         string? transactionCommand = null,
         IsolationLevel isolation = IsolationLevel.Unspecified
     )
     {
         using var scope = StartOperation(operation);
 
-        if (transactionCommand is not null)
+        if (transactionCommand is not null && connection is not null)
         {
+            scope.SetCommandDetails(connection, transactionCommand);
             scope.SetTransactionDetails(transactionCommand, isolation);
         }
 
@@ -133,7 +142,25 @@ public static class CassieDiagnostics
                 : null;
         }
 
-        internal void SetQueryDetails(string sql, string? serverAddress, int? serverPort, string? database = null)
+        internal void SetCommandDetails(CassieConnection connection, string sql, bool hasParameters = false)
+        {
+            if (!ShouldDescribeQuery)
+            {
+                return;
+            }
+
+            CassieConnectionStringBuilder settings = [with(connection.ConnectionString)];
+            var database = string.IsNullOrEmpty(settings.Database) ? settings.Username : settings.Database;
+            SetQueryDetails(sql, settings.Host, settings.Port, database, hasParameters && settings.IncludeQueryText);
+        }
+
+        internal void SetQueryDetails(
+            string sql,
+            string? serverAddress,
+            int? serverPort,
+            string? database = null,
+            bool includeQueryText = false
+        )
         {
             var summary = SqlQuerySummary.Read(sql);
             _operationName = summary.Operation;
@@ -146,7 +173,15 @@ public static class CassieDiagnostics
                 _ = _activity.SetTag("db.operation.name", _operationName);
                 _ = _activity.SetTag("db.collection.name", _collection);
                 _ = _activity.SetTag("db.query.summary", summary.DisplayName);
-                _ = _activity.SetTag("db.namespace", database);
+                var databaseNamespace = database is not null && summary.Schema is { } schema
+                    ? $"{database}.{schema}" : database;
+                _ = _activity.SetTag("db.namespace", databaseNamespace);
+
+                if (includeQueryText && SqlQueryText.Sanitize(sql) is { } text)
+                {
+                    _ = _activity.SetTag("db.query.text", text);
+                }
+
                 _ = _activity.SetTag("server.address", serverAddress);
                 _ = _activity.SetTag("server.port", serverPort);
             }

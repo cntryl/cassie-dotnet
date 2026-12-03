@@ -61,6 +61,19 @@ the credential from your application's identity provider.
 | Register clients with dependency injection | [Dependency injection](src/Cassie.DependencyInjection/README.md) |
 | Run against a disposable Cassie server | [Live tests](test/Cassie.Tests/Live/README.md) |
 
+## OpenTelemetry
+
+The Cassie activity source and meter are both named `Cntryl.Cassie`. Use
+`AddCassieInstrumentation()` from the DI package to register them. Query spans
+report the operation, database, collection when known, server endpoint, and
+SQLSTATE on failure. Pool metrics show idle and used connections, configured
+capacity, and wait time.
+
+Parameter values are always excluded. SQL text is off by default.
+`Include Query Text=true` records sanitized text for eligible parameterized
+commands, with placeholders in place of literals and values.
+[Span attributes and privacy rules](docs/ado-net.md#observability)
+
 ## Development
 
 Run the solution tests with the .NET 11 SDK and authenticated access to the

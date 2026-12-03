@@ -40,3 +40,23 @@ scope before authenticated operations and `LogoutAsync` when the server session
 should be revoked. Scope disposal releases the HTTP client; it does not log out
 at the server. Keep scopes isolated between users. Each scope creates its own
 cookie container rather than obtaining a pooled handler from `IHttpClientFactory`.
+
+## OpenTelemetry
+
+If your application uses the OpenTelemetry SDK, register Cassie with both
+provider builders. For example, with `OpenTelemetry.Extensions.Hosting`:
+
+```csharp
+using Cntryl.Cassie.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection;
+using OpenTelemetry.Metrics;
+using OpenTelemetry.Trace;
+
+services.AddOpenTelemetry()
+    .WithTracing(tracing => tracing.AddCassieInstrumentation())
+    .WithMetrics(metrics => metrics.AddCassieInstrumentation());
+```
+
+Configure exporters on those builders as usual. Both registrations subscribe to
+`Cntryl.Cassie`. See [Cassie observability](../../docs/ado-net.md#observability)
+for span attributes, pool metrics, and the query text privacy rules.

@@ -14,3 +14,26 @@ Cntryl.Cassie.Connection.CassieDataSource.CassieDataSource(string! connectionStr
 Cntryl.Cassie.Rest.CassieRestClient.CassieRestClient(System.Net.Http.HttpClient! httpClient, System.TimeProvider! timeProvider) -> void
 Cntryl.Cassie.Rest.CassieRestClient.CassieRestClient(System.Uri! baseAddress, System.TimeProvider! timeProvider) -> void
 Cntryl.Cassie.Connection.CassieDataSource.CassieDataSource(string! connectionString, System.TimeProvider! timeProvider, System.Func<System.Threading.CancellationToken, System.Threading.Tasks.ValueTask<string!>>! passwordProvider) -> void
+Cntryl.Cassie.CassieException.Kind.get -> Cntryl.Cassie.CassieFailureKind
+Cntryl.Cassie.CassieException.Outcome.get -> Cntryl.Cassie.CassieFailureOutcome
+Cntryl.Cassie.CassieFailureKind
+Cntryl.Cassie.CassieFailureKind.Other = 0 -> Cntryl.Cassie.CassieFailureKind
+Cntryl.Cassie.CassieFailureKind.Capacity = 1 -> Cntryl.Cassie.CassieFailureKind
+Cntryl.Cassie.CassieFailureKind.TransactionConflict = 2 -> Cntryl.Cassie.CassieFailureKind
+Cntryl.Cassie.CassieFailureKind.Canceled = 3 -> Cntryl.Cassie.CassieFailureKind
+Cntryl.Cassie.CassieFailureKind.Protocol = 4 -> Cntryl.Cassie.CassieFailureKind
+Cntryl.Cassie.CassieFailureKind.Connection = 5 -> Cntryl.Cassie.CassieFailureKind
+Cntryl.Cassie.CassieFailureKind.OutcomeUncertain = 6 -> Cntryl.Cassie.CassieFailureKind
+Cntryl.Cassie.CassieFailureOutcome
+Cntryl.Cassie.CassieFailureOutcome.Unspecified = 0 -> Cntryl.Cassie.CassieFailureOutcome
+Cntryl.Cassie.CassieFailureOutcome.RejectedBeforeDispatch = 1 -> Cntryl.Cassie.CassieFailureOutcome
+Cntryl.Cassie.CassieFailureOutcome.StatementFailed = 2 -> Cntryl.Cassie.CassieFailureOutcome
+Cntryl.Cassie.CassieFailureOutcome.Unconfirmed = 3 -> Cntryl.Cassie.CassieFailureOutcome
+Cntryl.Cassie.Connection.CassieConnectionStringBuilder.IncludeQueryText.get -> bool
+Cntryl.Cassie.Connection.CassieConnectionStringBuilder.IncludeQueryText.set -> void
+Cntryl.Cassie.Data.CassieTransaction.Outcome.get -> Cntryl.Cassie.Data.CassieTransactionOutcome
+Cntryl.Cassie.Data.CassieTransactionOutcome
+Cntryl.Cassie.Data.CassieTransactionOutcome.Active = 0 -> Cntryl.Cassie.Data.CassieTransactionOutcome
+Cntryl.Cassie.Data.CassieTransactionOutcome.Committed = 1 -> Cntryl.Cassie.Data.CassieTransactionOutcome
+Cntryl.Cassie.Data.CassieTransactionOutcome.RolledBack = 2 -> Cntryl.Cassie.Data.CassieTransactionOutcome
+Cntryl.Cassie.Data.CassieTransactionOutcome.Unconfirmed = 3 -> Cntryl.Cassie.Data.CassieTransactionOutcome

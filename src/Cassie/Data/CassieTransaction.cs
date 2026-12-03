@@ -9,7 +9,6 @@ namespace Cntryl.Cassie.Data;
 public sealed class CassieTransaction : DbTransaction
 {
     private readonly CassieConnection _connection;
-    private bool _completed;
 
     internal CassieTransaction(CassieConnection connection, IsolationLevel isolationLevel)
     {
@@ -24,7 +23,11 @@ public sealed class CassieTransaction : DbTransaction
     public override bool SupportsSavepoints => true;
 
     /// <summary>Gets the connection this transaction belongs to, or null once the transaction has ended.</summary>
-    public new CassieConnection? Connection => _completed ? null : _connection;
+    public new CassieConnection? Connection => Outcome == CassieTransactionOutcome.Active ? _connection : null;
+
+    /// <summary>Gets the transaction outcome observed by the driver.</summary>
+    /// <remarks>Check this after a failed commit before deciding whether to replay any writes.</remarks>
+    public CassieTransactionOutcome Outcome { get; private set; }
 
     /// <inheritdoc />
     protected override DbConnection? DbConnection => Connection;
@@ -104,7 +107,7 @@ public sealed class CassieTransaction : DbTransaction
     /// <inheritdoc />
     protected override void Dispose(bool disposing)
     {
-        if (disposing && !_completed && _connection.State == ConnectionState.Open)
+        if (disposing && Outcome == CassieTransactionOutcome.Active && _connection.State == ConnectionState.Open)
         {
             _connection.RunSynchronously(() => _connection.DisposeTransactionAsync(this));
         }
@@ -115,7 +118,7 @@ public sealed class CassieTransaction : DbTransaction
     /// <inheritdoc />
     public override async ValueTask DisposeAsync()
     {
-        if (!_completed && _connection.State == ConnectionState.Open)
+        if (Outcome == CassieTransactionOutcome.Active && _connection.State == ConnectionState.Open)
         {
             await _connection.DisposeTransactionAsync(this).ConfigureAwait(false);
         }
@@ -132,7 +135,7 @@ public sealed class CassieTransaction : DbTransaction
     {
         EnsureActive();
         return CassieDiagnostics.ObserveTransactionAsync(sql, IsolationLevel,
-            () => _connection.EndTransactionAsync(this, sql, cancellationToken), _connection.Logger);
+            () => _connection.EndTransactionAsync(this, sql, cancellationToken), _connection);
     }
 
     private void ExecuteSavepoint(string operation, string name)
@@ -151,15 +154,15 @@ public sealed class CassieTransaction : DbTransaction
 
     private void EnsureActive()
     {
-        if (_completed || !ReferenceEquals(_connection.ActiveTransaction, this))
+        if (Outcome != CassieTransactionOutcome.Active || !ReferenceEquals(_connection.ActiveTransaction, this))
         {
             throw new InvalidOperationException("The transaction is no longer active.");
         }
     }
 
-    internal void MarkCompleted()
+    internal void MarkCompleted(CassieTransactionOutcome outcome)
     {
-        _completed = true;
+        Outcome = outcome;
         _connection.CompleteTransaction(this);
     }
 }

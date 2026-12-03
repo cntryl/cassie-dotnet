@@ -7,6 +7,8 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/Cassie/Cassie.csproj"/>
+    <ProjectReference Include="../../src/Cassie.DependencyInjection/Cassie.DependencyInjection.csproj"/>
+    <PackageReference Include="OpenTelemetry.Exporter.InMemory" Version="1.21.0"/>
     <PackageReference Include="xunit.v3" Version="4.0.3"/>
   </ItemGroup>
 </Project>
