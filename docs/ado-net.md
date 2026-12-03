@@ -165,7 +165,7 @@ points where callers most often depend on exact behavior.
   collection. Parameters are input-only.
 - **`RecordsAffected`** is -1 for statements that report no row count, and the sum
   of the counts otherwise.
-- **Not supported:** output parameters, XML parameters, binary `COPY`,
+- **Not supported:** output parameters, XML parameters, typed binary `COPY` row encoding,
   `System.Transactions` enlistment, and `CommandBehavior.SchemaOnly` for batches.
   Unsupported operations throw `NotSupportedException` with a message naming the
   feature.
@@ -269,8 +269,12 @@ PostgreSQL array rank, dimensions, lower bounds, and element type for binary
 results; text-format array results remain strings. See the type and value
 contracts in the tests for detailed mappings and edge cases.
 
-`CopyFromAsync` and `CopyToAsync` stream raw `COPY` data. COPY does not accept
-command parameters. The provider also supports `DbDataAdapter` table filling;
+`CopyFromAsync` and `CopyToAsync` stream raw `COPY` data, including PostgreSQL
+binary data on server-supported types and COPY forms. Select `FORMAT BINARY` in
+the SQL and pass a stream of already encoded binary rows to `CopyFromAsync`.
+The SDK forwards the bytes. The caller supplies the binary header, field
+encodings, and trailer when writing data. COPY does not accept command
+parameters. The provider also supports `DbDataAdapter` table filling;
 `Update` requires caller-supplied modification commands and uses reflection-based
 ADO.NET behavior that may need trimming annotations.
 

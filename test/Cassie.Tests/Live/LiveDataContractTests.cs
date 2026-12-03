@@ -112,6 +112,41 @@ public sealed class LiveDataContractTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task ShouldRoundTripRowsGivenBinaryCopyStreamWhenExportedAndReimported()
+    {
+        // Arrange
+        var cancellationToken = TestContext.Current.CancellationToken;
+        await _live.CreateProbeTableAsync();
+        using var command = _live.CreateCommand();
+        command.CommandText = $"INSERT INTO {LiveSession.ProbeTable} VALUES (1, 'café'), (2, NULL)";
+        _ = await command.ExecuteNonQueryAsync(cancellationToken);
+        await using MemoryStream binary = new();
+
+        // Act
+        command.CommandText = $"COPY {LiveSession.ProbeTable} (id, label) TO STDOUT WITH (FORMAT BINARY)";
+        var exported = await command.CopyToAsync(binary, cancellationToken);
+        command.CommandText = $"DELETE FROM {LiveSession.ProbeTable}";
+        _ = await command.ExecuteNonQueryAsync(cancellationToken);
+        binary.Position = 0;
+        command.CommandText = $"COPY {LiveSession.ProbeTable} (id, label) FROM STDIN WITH (FORMAT BINARY)";
+        var imported = await command.CopyFromAsync(binary, cancellationToken);
+        command.CommandText = $"SELECT id, label FROM {LiveSession.ProbeTable} ORDER BY id";
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+
+        // Assert
+        Assert.Equal(2, exported);
+        Assert.Equal(2, imported);
+        Assert.Equal("PGCOPY\n"u8.ToArray(), binary.ToArray()[..7]);
+        Assert.True(await reader.ReadAsync(cancellationToken));
+        Assert.Equal(1, reader.GetInt32(0));
+        Assert.Equal("café", reader.GetString(1));
+        Assert.True(await reader.ReadAsync(cancellationToken));
+        Assert.Equal(2, reader.GetInt32(0));
+        Assert.True(await reader.IsDBNullAsync(1, cancellationToken));
+        Assert.False(await reader.ReadAsync(cancellationToken));
+    }
+
+    [Fact]
     public async Task ShouldStreamCsvGivenOrderedQueryWhenCopyToRuns()
     {
         // Arrange
