@@ -1,221 +1,187 @@
 # ADO.NET support
 
-`Cassie` implements the standard ADO.NET connection, command, parameter, reader,
-transaction, and data source APIs for Cassie's pgwire interface. It targets
-Cassie's documented SQL and type contract; it is not a general PostgreSQL
-replacement.
+Use `Cntryl.Cassie` for ADO.NET connections, commands, readers, transactions,
+batches, and COPY over pgwire. The [Cassie feature contract](https://github.com/cntryl/cassie/blob/main/docs/feature-support.md)
+defines the SQL, types, and catalog behavior available to the client.
 
 ## Connections
 
-Create a `CassieDataSource` for a shared connection string, or create a
-`CassieConnection` directly. Data source connections are caller-owned. Disposing
-the data source stops new connections; it leaves existing connections, shared
-connection pools, and its optional `ILoggerFactory` alone.
+Share a `CassieDataSource` across the application and dispose each connection
+after use. Disposing the data source prevents new connections. Callers own
+open connections and the logger factory. Physical pools are shared by
+connection settings, clock instance, and password-provider identity. A
+returned session is reset with `DISCARD ALL`. Use `CassieConnection.ClearPool`
+or `ClearAllPools` to close idle sessions.
 
-TLS certificate and host-name validation are on by default. Set
-`SSL Root Certificate` when using a private CA. `SSL Mode=Prefer` allows a
-cleartext fallback if the server declines TLS; `SSL Mode=Disable` opts out.
-Cassie's current authentication contract uses a cleartext password inside the
-TLS connection; SCRAM is not supported.
+TLS and certificate hostname validation are enabled by default. Set
+`SSL Root Certificate` for a private CA. `SSL Mode=Prefer` permits plaintext
+when the server declines TLS. TLS protects Cassie's cleartext password
+handshake. SCRAM is unsupported.
 
-When Cassie rejects startup at capacity, it can return `53300`. The provider
-exposes a transient `CassieException` for this case with static passwords and
-password providers. Callback-path error details remain redacted.
+Omit `Password` and construct a
+`CassieDataSource(connectionString, TimeProvider.System, passwordProvider)`
+for short-lived credentials such as Cassie AWS IAM tokens. The callback accepts
+the open cancellation token and can run concurrently for new physical
+connections. Pool reuse skips it. Use verified TLS with the callback.
+Startup capacity rejection `53300` is a transient `CassieException`;
+credential callbacks keep error details redacted.
 
-Pooling is on by default. `Maximum Pool Size` defaults to 100. Returned sessions
-are reset with `DISCARD ALL`; set `Pooling=false` to disable pooling. `Options`
-passes startup settings such as `-c TimeZone=UTC` to Cassie.
-
-`ChangeDatabase` reconnects with a different startup database and requires an
-open connection with no active reader or transaction. When the database is
-omitted, the username is used as the startup database.
-
-The `CassieDataSource(connectionString, timeProvider)` and
-`CassieConnection(timeProvider)` constructors accept a clock for open and
-command deadlines, pool lifetimes, and recovery. The default is
-`TimeProvider.System`. Connections with the same settings share a pool when
-they use the same clock instance.
+`CassieDataSource(connectionString, timeProvider)` sets the clock for deadlines
+and pool lifetimes. `ChangeDatabase` reconnects with a different startup
+database. It requires an open connection with no active reader or transaction.
 
 ### Connection string keywords
 
-Keywords are case-insensitive. An unrecognized keyword, or a value outside the
-allowed range, fails when the connection opens rather than being ignored.
+Keywords are case-insensitive. `CassieConnectionStringBuilder.ValidateKeywords()`
+checks keyword names. The builder's typed properties validate values.
 
 | Keyword | Default | Meaning |
 | --- | --- | --- |
 | `Host` | `localhost` | Server host name or address. |
-| `Port` | `5432` | Server port, 1 to 65535. |
-| `Database` | the user name | Startup database. |
-| `Username` | none (required) | User name. |
-| `Password` | empty | Password. |
+| `Port` | `5432` | Server port, 1–65,535. |
+| `Username` | Required | Login name. |
+| `Database` | User name | Startup database. |
+| `Password` | Empty | Login password. |
 | `SSL Mode` | `Require` | `Require`, `Prefer`, or `Disable`. |
-| `SSL Root Certificate` | empty | Path to a PEM bundle of trusted roots; empty uses platform trust. |
-| `Timeout` | `15` | Seconds allowed to open a connection; 0 disables the limit. |
-| `Command Timeout` | `30` | Default command timeout in seconds; 0 disables it. |
-| `Application Name` | `Cassie .NET` | Client application name reported to the server. |
-| `Options` | empty | Startup options, such as `-c TimeZone=UTC`. |
-| `Protocol Version` | `3.0` | Requires pgwire 3.0 or 3.2. With a server that supports 3.2, selecting it enables the server's longer cancellation keys. An explicit request for 3.2 fails if the server selects a lower version. |
-| `Trace Context` | `false` | Propagates W3C trace context on supported query paths. |
-| `Include Query Text` | `false` | Adds sanitized SQL text to sampled spans for individual parameterized commands. |
-| `Pooling` | `true` | Whether physical connections are pooled. |
-| `Maximum Pool Size` | `100` | Physical connections per pool, 1 to 1000. |
-| `Connection Idle Lifetime` | `300` | Seconds an idle pooled session is kept; 0 disables the limit. |
-| `Connection Lifetime` | `0` | Maximum age of a pooled session in seconds; 0 disables the limit. |
+| `SSL Root Certificate` | Platform trust | PEM bundle of trusted roots. |
+| `Timeout` | `15` | Open deadline in seconds. Zero disables the deadline. |
+| `Command Timeout` | `30` | Default command deadline in seconds. Zero disables the deadline. |
+| `Application Name` | `Cassie .NET` | Application name reported at startup. |
+| `Options` | Empty | Startup options such as `-c TimeZone=UTC`. |
+| `Protocol Version` | `3.0` | Explicitly select pgwire `3.0` or `3.2`. A requested `3.2` must be negotiated successfully. |
+| `Trace Context` | `false` | Forward W3C trace context on supported query paths. |
+| `Include Query Text` | `false` | Add sanitized text to sampled spans for eligible parameterized commands. |
+| `Pooling` | `true` | Reuse physical connections. |
+| `Maximum Pool Size` | `100` | Physical connections per pool, 1–1,000. |
+| `Connection Idle Lifetime` | `300` | Idle seconds before eviction. Zero disables the limit. |
+| `Connection Lifetime` | `0` | Maximum physical session age in seconds. Zero disables the limit. |
 | `Fetch Size` | `128` | Rows requested per portal fetch for extended queries. |
 
-Time values accept 0 to 2147483 seconds. Connections that use identical settings
-share one pool for the process. `CassieConnection.ClearPool` and
-`CassieConnection.ClearAllPools` close idle pooled sessions. `CassieConnectionStringBuilder.ValidateKeywords`
-runs the same keyword and range checks without opening a connection.
+Time settings accept 0–2,147,483 seconds. Pgwire 3.2 enables longer server
+cancellation keys.
 
 ## Commands and readers
 
-Use `CassieCommand` with text commands and bound input parameters. Stored
-procedures use `CommandType.StoredProcedure`; the provider quotes the procedure
-name and sends positional input values in a `CALL`. Output parameters and result
-rows from a procedure body are not part of Cassie's contract.
+Use `CassieCommand` with SQL and bound input parameters. With
+`CommandType.StoredProcedure`, the driver quotes the procedure name and sends
+positional inputs in `CALL`. Cassie's limited `CALL` workflow provides command
+metadata. Output parameters and procedure body result rows are unsupported.
 
-The provider's own types are available without casts: `connection.CreateCommand()`
-returns a `CassieCommand`, `command.Parameters` is a `CassieParameterCollection`,
-and `command.Connection`, `command.Transaction`, `connection.BeginTransaction()`,
-and `connection.CreateBatch()` are typed the same way. Assigning a connection or
-transaction from another provider through the base-class properties throws
-`InvalidCastException`. `DbProviderFactories.GetFactory(connection)` returns
-`CassieProviderFactory.Instance`.
+`Prepare` and `PrepareAsync` register a reusable server statement. Changing
+the SQL, parameter types, or physical session causes re-preparation.
+`DbProviderFactories.GetFactory(connection)` returns
+`CassieProviderFactory.Instance`, which creates typed commands, parameters,
+connections, and batches.
 
-`Prepare` and `PrepareAsync` register a server statement for reuse. Changing SQL,
-parameter types, or the underlying server session triggers re-preparation.
-`BinaryResults` requests binary results where the provider has a matching codec;
-results use text format by default.
+### Wire formats
 
-Parameter values are sent in binary when the provider has a binary codec for the
-type and in text otherwise. `CassieParameter.ParameterFormat` overrides that
-choice for one parameter: `Auto` (the default), `Text`, or `Binary`. Requesting
-`Binary` for a type without a binary codec fails before anything is sent.
+Results use text by default. `BinaryResults=true` requests binary for **every
+result column**. Each returned type needs a binary result codec supported by
+both Cassie and the provider. Use text results for a query that includes a
+text-only type such as anonymous `record`.
 
-Async connection, command, reader, transaction, and COPY methods support
-cancellation. The reader drains results when it closes so the connection can be
-reused. Extended queries fetch up to 128 rows per portal request by default.
-Paged `RETURNING` reports the complete mutation count after the reader drains.
-A zero-column result can still have rows. `GetStream`
-and `GetTextReader` wrap values already buffered for the current row; they do not
-stream individual fields directly from the socket.
+Parameter format is independent of result format. `CassieParameter.ParameterFormat`
+defaults to `Auto`, which selects a binary codec when available and text
+otherwise. Use `Text` or `Binary` to override one parameter. An unsupported
+explicit binary format fails before the request is sent.
 
-`GetSchema`, `GetSchemaAsync`, `GetSchemaTable`, and `GetColumnSchema` expose the
-metadata Cassie reports. Base-table origin, nullability, and key constraints
-remain unknown when they are absent from the server's row description.
+### Reader behavior
+
+- The default reader buffers a row and decodes fields on demand.
+  `CommandBehavior.SequentialAccess` reads fields in order from the connection.
+  `GetStream` and `GetBytes` stream `bytea`. `GetTextReader` and `GetChars`
+  stream supported text columns sent as UTF-8. `GetValue` materializes the selected field, as
+  does a `GetChars` call with a null buffer to get the character count.
+- After opening a text reader, use it for the rest of the field. Advancing
+  skips unread field data and invalidates earlier streams. Canceling an active
+  field read can close the physical connection to preserve wire alignment.
+- Closing a reader drains remaining results for reuse when the wire state
+  permits it. Extended queries page results by portal. Paged `RETURNING`
+  exposes the total mutation count after the reader drains. A result can
+  contain rows with zero columns.
+- `GetSchema`, `GetSchemaAsync`, `GetSchemaTable`, and `GetColumnSchema` expose
+  available catalog and wire metadata. `KeyInfo` throws
+  `NotSupportedException` before dispatch because Cassie omits column origins.
+  Use the catalogs for a specific table's key definitions.
+
+Synchronous methods use blocking I/O on the calling thread. Canceling or timing
+out a blocking operation can close its physical session. Async connection,
+command, reader, transaction, and COPY methods accept cancellation tokens.
+
+### Contract details
+
+- `GetOrdinal` tries an exact name match, then a case-insensitive match.
+  An unknown name or out-of-range ordinal throws `IndexOutOfRangeException`.
+  An out-of-order sequential read, closed reader, or missing current row throws
+  `InvalidOperationException`.
+- A typed getter can convert a text value. For example, `GetInt32` parses a
+  text integer and reports a malformed or overflowing value as
+  `FormatException` or `OverflowException`.
+- `GetSchemaTable` returns null when there is no result set and throws
+  `InvalidOperationException` after close.
+- `CassieParameter.DbType` defaults to `DbType.Object` to infer the type from the
+  value. Parameter collection names and indexes outside the collection throw
+  `IndexOutOfRangeException`.
+- `RecordsAffected` sums reported row counts or returns -1 when the statements
+  provide none.
+- Output parameters, XML parameters, and `System.Transactions` enlistment are
+  unsupported.
 
 ## Transactions
 
-`BeginTransaction` and `BeginTransactionAsync` use `READ COMMITTED` by default.
-`IsolationLevel.RepeatableRead` and `IsolationLevel.Snapshot` both select
-Cassie's `REPEATABLE READ` isolation. Other levels throw
-`NotSupportedException`. A connection has at most one active transaction.
-A command that names a transaction must name the connection's active one.
+`BeginTransaction` defaults to `READ COMMITTED`. Both
+`IsolationLevel.RepeatableRead` and `IsolationLevel.Snapshot` select
+`REPEATABLE READ`. Other levels throw `NotSupportedException`. A connection
+allows one active transaction. A command with a transaction must use that
+connection's active transaction.
 
-Savepoints are supported (`SupportsSavepoints` is `true`) through `Save`,
-`Rollback(name)`, and `Release`, with async counterparts. `Commit` and
-`CommitAsync` throw `CassieException` if the server reports a rollback.
-Disposal gives an active transaction five seconds to roll back. If a reader
-owns the connection or the server cannot confirm rollback, disposal closes the
-physical connection. Returning a pooled connection also rolls back any active
-transaction before reuse. `Connection` returns `null` once the transaction ends
-or the connection closes.
-
-Cassie's buffered write policy acknowledges commit before a synchronous
-durability fence. Keep projection writes and their Cassie checkpoint in the
-same transaction. Recover from the stored checkpoint and retain the upstream
-events needed to replay after recovery. [Cassie write recovery contract](https://github.com/cntryl/cassie/blob/main/docs/sql-replayable-transaction-contract.md#durability-and-recovery)
+Use `Save`, `Rollback(name)`, and `Release` for savepoints. `Commit` reports
+an acknowledged rollback as a `CassieException`. Disposal gives an active
+transaction five seconds to roll back. If a reader owns the connection or
+rollback cannot be confirmed, the driver closes the physical session. Returning
+a pooled session rolls back any active transaction. The transaction's
+`Connection` becomes null when the transaction ends or the connection closes.
 
 ### Recovering from failed writes
 
 Use `CassieException.Kind` for the SQLSTATE category and
-`CassieException.Outcome` for the dispatch or completion evidence.
+`CassieException.Outcome` for dispatch or completion evidence.
 `IsTransient` indicates a fault that may clear. Replay depends on the outcome
 and your application's idempotency.
 
 | Evidence | Recovery |
 | --- | --- |
-| `RejectedBeforeDispatch` during startup, such as capacity SQLSTATE `53300` | Apply a bounded backoff before opening a connection again. This connection dispatched no SQL. |
-| `StatementFailed` with `40001` or `40P01` | Roll back any remaining transaction, then retry the entire unit of work from a fresh view if its external effects permit replay. |
-| Cancellation, `57014`, or a timeout | Honor the caller's cancellation or deadline. Check the transaction outcome and roll back an active failed transaction before reusing it. A synchronized, acknowledged session can be reused. |
-| Protocol violation `08P01` | Diagnose the protocol error. Confirm any preceding writes before retrying. |
-| `Unconfirmed`, including `08007`, `40003`, or storage failure `58030` | Reconcile with application state before resubmitting writes. Storage recovery may be required before reads can establish what happened. |
+| Startup `RejectedBeforeDispatch`, such as `53300` | Back off before opening another connection. The rejected connection dispatched no SQL. |
+| Statement failure `40001` or `40P01` | Roll back any active transaction and retry the entire unit from a fresh view if its external effects allow it. |
+| Cancellation, `57014`, or timeout | Honor the cancellation or deadline. Check the transaction outcome and roll back an active failed transaction before reuse. |
+| Protocol violation `08P01` | Diagnose the protocol error and confirm preceding writes before retrying. |
+| Unconfirmed outcome `08007`, `40003`, or storage error `58030` | Reconcile application state before resubmitting. Storage may need recovery first. |
 
-After `CommitAsync` or `RollbackAsync` throws, check
-`CassieTransaction.Outcome` on the existing transaction object:
+After a commit or rollback error, read `CassieTransaction.Outcome` on the
+existing transaction handle.
 
-- `Active` means the transaction is still associated with the connection.
-  A token canceled before sending COMMIT leaves the transaction active.
-- `Committed` requires Cassie's COMMIT tag and idle ReadyForQuery. A caller
-  cancellation may still be reported if it races this acknowledgement.
-- `RolledBack` means rollback was acknowledged, or Cassie rejected the commit
-  with a transaction conflict and returned to idle.
-- `Unconfirmed` means the driver lacks enough evidence. Losing the session
-  after sending COMMIT can leave the write durable even when the call throws
-  an I/O or cancellation exception. A COMMIT tag without idle ReadyForQuery
-  is also unconfirmed.
+- `Active` means the transaction remains associated with the connection.
+  Cancellation before COMMIT leaves it active.
+- `Committed` requires the COMMIT tag and idle ReadyForQuery. Caller
+  cancellation can still be reported if it races that acknowledgement.
+- `RolledBack` means Cassie acknowledged rollback or rejected COMMIT with a
+  transaction conflict and returned to idle.
+- `Unconfirmed` means the driver lacks completion evidence. A lost or partial
+  reply after COMMIT leaves the write outcome unresolved.
 
-For a projector, use a fresh connection after recovery and read the checkpoint
-that was written in the same transaction as the projection. If the checkpoint
-already covers the attempted events, advance from that position. Otherwise,
-resume from the durable checkpoint. Use the equivalent idempotency record for
-other writes. A lost reply from an autocommit write also requires reconciliation
-when its dispatch is uncertain. The driver performs no automatic write replay.
-
-## Contract details
-
-The provider follows the documented `System.Data.Common` contracts. These are the
-points where callers most often depend on exact behavior.
-
-- **Synchronous members do real blocking I/O.** `Open`, `Close`, `ExecuteReader`,
-  `Read`, `NextResult`, `Prepare`, and the transaction methods run on the calling
-  thread and do not wait on the thread pool. A blocking call cannot observe a
-  cancellation token, so a timeout or `Cancel` during a synchronous call closes
-  the connection underneath it; the call then fails with the timeout or
-  cancellation error.
-- **Reader buffering.** The default reader buffers a row and decodes fields on
-  demand. `CommandBehavior.SequentialAccess` consumes fields in order directly
-  from the connection. `GetStream` and `GetBytes` stream `bytea`. `GetTextReader`
-  and `GetChars` stream textual fields sent as UTF-8. `GetValue` materializes
-  the selected field, as does querying a text field's character count with
-  `GetChars` and a null buffer. After opening a text reader, use it for
-  the rest of that field. Advancing skips unread data and invalidates
-  older field streams. Canceling an in-progress field read can close the
-  physical connection to preserve wire synchronization.
-- **Column ordinals.** A getter called with an ordinal outside the result throws
-  `IndexOutOfRangeException`, as ADO.NET specifies. Getters throw
-  `InvalidOperationException` when the reader is closed or not positioned on a
-  row, and when `CommandBehavior.SequentialAccess` columns are read out of order.
-- **Column names.** `GetOrdinal` matches the exact name first and then ignores
-  case. An unknown name throws `IndexOutOfRangeException` naming the column, as
-  ADO.NET specifies.
-- **Typed getters convert leniently.** `GetInt32` on a text column parses the
-  text. A value that cannot be converted throws `FormatException` or
-  `OverflowException` rather than `InvalidCastException`.
-- **`GetSchemaTable`** returns `null` when the current statement produced no result
-  set, and throws `InvalidOperationException` once the reader is closed.
-- **Parameters.** `CassieParameter.DbType` defaults to `DbType.Object`, which means
-  "infer the type from the value"; ADO.NET documents `String` as the default. An
-  index outside the collection throws `IndexOutOfRangeException`, and so does
-  reading, assigning, or removing a parameter by a name that is not in the
-  collection. Parameters are input-only.
-- **`RecordsAffected`** is -1 for statements that report no row count, and the sum
-  of the counts otherwise.
-- **Not supported:** output parameters, XML parameters,
-  `System.Transactions` enlistment, `CommandBehavior.KeyInfo`, and
-  `CommandBehavior.SchemaOnly` for batches. Cassie currently omits result column
-  origins on pgwire, so `KeyInfo` throws `NotSupportedException` before running
-  the command. Use the database catalogs when you need a table's key definitions.
+Cassie's buffered write policy acknowledges commit before a synchronous
+durability fence. Write projector mutations and their checkpoint together, and
+retain the upstream events. After an uncertain write, recover and read the
+durable checkpoint or idempotency record before replaying. This also applies
+to autocommit writes whose reply was lost. Replay is application-managed.
+[Cassie write recovery contract](https://github.com/cntryl/cassie/blob/main/docs/sql-replayable-transaction-contract.md#durability-and-recovery)
 
 ## Batches
 
-`CassieBatch` (`connection.CreateBatch()`, `CassieProviderFactory.CreateBatch()`,
-or `CassieDataSource.CreateBatch()`) runs several commands in one network round
-trip. Each command is sent as Parse, Bind, Describe, and Execute, and one Sync
-ends the pipeline, so the batch is written once and the responses are read
-afterwards. Parameters bind as they do for `CassieCommand`. Batch commands are
-not paged: each streams its whole result.
+`CassieBatch` pipelines Parse, Bind, Describe, and Execute for each command
+and ends with one Sync. Batch results stream without portal paging. The driver
+validates and encodes parameters before sending the batch or opening a
+connection for a connectionless batch.
 
 ```csharp
 await using CassieBatch batch = new(connection, transaction);
@@ -223,114 +189,73 @@ batch.BatchCommands.Add("INSERT INTO ledger (name) VALUES (@name)")
     .Parameters.Add(new CassieParameter { ParameterName = "name", Value = "alpha" });
 batch.BatchCommands.Add("SELECT count(*) FROM ledger");
 await using DbDataReader reader = await batch.ExecuteReaderAsync();
-do { while (await reader.ReadAsync()) { /* rows of this command */ } }
+do { while (await reader.ReadAsync()) { /* consume rows */ } }
 while (await reader.NextResultAsync());
 ```
 
-- `ExecuteReader` yields one result per command that returns a result set, in
-  order. Commands that return none, such as `INSERT`, are skipped, exactly as
-  for a multi-statement `CassieCommand`; their row counts are on each
-  `CassieBatchCommand`. `reader.RecordsAffected` is the sum.
-  `ExecuteNonQuery` returns that sum. `ExecuteScalar` returns the first column of
-  the first row of the first result that has columns; the rest of the batch still
-  runs and is read.
-- `CassieBatchCommand.RecordsAffected` is set per command as the server reports
-  it: the row count, or -1 for a completed statement without one such as
-  `SELECT`. It is 0 for a command that affected no rows, failed, or was skipped.
-- Every parameter of every command is validated and encoded before anything is
-  sent (and before a connectionless batch opens a connection), so a bad parameter
-  fails without closing the connection or its transaction.
-- With one Sync, the server skips the commands after the first error. That error
-  is thrown as `CassieException` when the reader reaches the failing command (or
-  from the `Execute` method), after the response has been read to
-  ReadyForQuery, so the connection stays usable. `CassieException.BatchCommand`
-  is the command that failed. Commands that completed before
-  the failure keep their `RecordsAffected`; the failing and skipped commands
-  report 0. Outside an explicit transaction the server may treat the pipeline as one
-  implicit transaction and undo the completed commands, so use a transaction
-  when the commands must succeed or fail together.
-- `Timeout`, `Cancel`, and cancellation tokens work as for commands and cover the
-  whole batch. Synchronous members use blocking I/O on the calling thread.
-- `Prepare` and `PrepareAsync` validate the batch (connection, transaction, and
-  parameter binding) and then prepare each command as a server statement. Later
-  executions bind to those statements instead of parsing the SQL again, and a
-  command is prepared again when its SQL, parameter types, or session changes.
-  Disposing the batch closes the statements. A batch from a data source is only
-  validated, because each execution uses a new connection.
-- A batch from a `DbDataSource` has no connection: each execution opens a pooled
-  connection and closes it when the reader is closed. It cannot take a
-  transaction. `CommandBehavior.SchemaOnly` is not supported for batches.
+- Readers expose result sets in command order and skip commands with no
+  result set. `ExecuteNonQuery` sums row counts. `ExecuteScalar` returns the
+  first field of the first row of the first result with columns and drains
+  the rest of the batch.
+- `CassieBatchCommand.RecordsAffected` reflects the command tag. A completed
+  statement without a row count reports -1. Failed or skipped commands
+  report 0.
+- The server skips commands after the first error. `CassieException.BatchCommand`
+  identifies the failed command. The connection can be reused after the reader
+  recovers to ReadyForQuery. Earlier reported counts can precede rollback
+  of an implicit transaction. Use an explicit transaction to control atomicity.
+- `Prepare` prepares each statement on the assigned connection. SQL, parameter
+  type, or session changes trigger re-preparation, and disposal releases the
+  statements. For a data-source batch, `Prepare` only validates because execution
+  opens its own connection. Connectionless batches cannot take a transaction.
+- Batch timeout and cancellation apply to the whole operation.
+  Batches reject `CommandBehavior.SchemaOnly`; use an individual command
+  to describe its result.
 
 ## Observability
 
-The provider reports through the standard .NET diagnostics types, all named
-`Cntryl.Cassie` (`CassieDiagnostics.Name`).
+The activity source and meter both use `Cntryl.Cassie`
+(`CassieDiagnostics.Name`). Register them through
+[`AddCassieInstrumentation()`](../src/Cassie.DependencyInjection/README.md#opentelemetry)
+or with `AddSource` and `AddMeter`.
 
-- **Tracing.** `CassieDiagnostics.ActivitySource` starts a client activity named
-  `cassie.<operation>` for connection and batch operations. SQL operations use
-  `<operation> <collection>` where the collection can be inferred safely, for example
-  `SELECT ledger`. Activities carry `db.system.name=cassie`, `db.operation.name`,
-  `db.collection.name`, a structural `db.query.summary`, the database namespace,
-  and server address and port where available. The namespace includes the
-  schema when one is explicit in a single relation. Query spans include the number
-  of received rows. Failed operations record the SQLSTATE when available
-  and use it as the error type.
-  Transaction begin, commit, and rollback spans include the effective isolation
-  in `cassie.transaction.isolation_level`.
-- **Metrics.** `CassieDiagnostics.Meter` publishes the counter
-  `cassie.client.operations` and the histogram `cassie.client.operation.duration`
-  (milliseconds), plus `db.client.operation.duration` (seconds). Legacy provider metrics
-  and semantic-convention tags include `db.system`, `db.operation`, `db.system.name`,
-  `db.operation.name`, and `outcome` (`success` or `error`).
-  Pool instruments report `db.client.connection.count` (idle and used slots),
-  `db.client.connection.max`, and `db.client.connection.wait_time` in seconds.
-- **Logging.** Set `CassieConnection.LoggerFactory` or
-  `CassieDataSource.LoggerFactory` to receive connection opened and closed events
-  at Information and operation failures at Warning.
+| Signal | Contents |
+| --- | --- |
+| Query spans | Operation, known relation and namespace, server endpoint, rows received, and SQLSTATE on failure. |
+| Transaction spans | Begin, commit, and rollback with the effective isolation level. |
+| Metrics | `db.client.operation.duration` in seconds, `db.client.connection.count` by state, `db.client.connection.max`, and `db.client.connection.wait_time` in seconds. The legacy `cassie.client.operations` and `cassie.client.operation.duration` in milliseconds also remain available. |
+| Logs | Set `LoggerFactory` on the connection or data source for connection lifecycle and operation failures. |
 
-Parameter values, credentials, and server error details are excluded from
-activities, metrics, and logs. Span attributes and summaries can contain
-database, schema, table, and graph identifiers. SQL text is off by default.
-`Include Query Text=true` enables `db.query.text` for individual commands that
-use bound parameters. The provider replaces placeholders and SQL literals
-with `?`, removes comments, masks quoted identifiers in the text, and omits
-text it cannot sanitize safely. Keep sensitive data in parameters and use
-static identifiers. Query text is only a span attribute.
+Telemetry excludes bound values, credentials, and server error details.
+Spans and summaries can contain database, schema, table, and graph identifiers.
+SQL text is off by default. `Include Query Text=true` adds sanitized
+`db.query.text` to sampled spans for eligible parameterized commands. It
+replaces values and literals with placeholders, removes comments, masks
+quoted identifiers, and omits text it cannot safely sanitize.
 
-Use `AddCassieInstrumentation()` on the tracer and meter builders with
-[Cntryl.Cassie.DependencyInjection](../src/Cassie.DependencyInjection/README.md).
-For direct registration, pass `CassieDiagnostics.Name` to `AddSource` and
-`AddMeter`. Enable `Trace Context=true` to
-join the server span to the current W3C trace. Standalone Simple Query uses a
-leading trace comment. Extended execution sends its parent only when Cassie
-announces support for the prepared-query carrier at startup. Each command in
-an opted-in batch uses the batch's client span as its parent.
+`Trace Context=true` forwards W3C parent context. Standalone Simple Query uses
+a leading comment. Extended commands and batches forward context when the
+server advertises its prepared-query carrier at startup.
 
 ## Values and COPY
 
-The provider uses binary parameters when a matching codec exists and otherwise
-uses text. Supported values include common scalar types, UUID, date/time types,
-network and MAC addresses, bit strings, intervals, LSNs, vectors, and registered
-arrays. `CassieNumeric` preserves exact `NUMERIC` values. `CassieArray` preserves
-PostgreSQL array rank, dimensions, lower bounds, and element type for binary
-results; text-format array results remain strings. See the type and value
-contracts in the tests for detailed mappings and edge cases.
+The provider maps supported Cassie types to CLR values. `CassieNumeric`
+preserves exact `NUMERIC` values. Binary array results use `CassieArray` to
+preserve element type, rank, dimensions, and lower bounds. Text array results
+use strings. Cassie vectors require the applicable vector extension and
+database-specific type identity.
 
-`CopyFromAsync` and `CopyToAsync` stream raw `COPY` data, including PostgreSQL
-binary data on server-supported types and COPY forms. Select `FORMAT BINARY` in
-the SQL and pass a stream of already encoded binary rows to `CopyFromAsync`.
-The SDK forwards the bytes. The caller supplies the binary header, field
-encodings, and trailer when writing data. COPY does not accept command
-parameters. The provider also supports `DbDataAdapter` table filling;
-`Update` requires caller-supplied modification commands and uses reflection-based
-ADO.NET behavior that may need trimming annotations.
+`CopyFromAsync` and `CopyToAsync` forward streams for server-supported COPY
+forms. With raw `COPY ... FROM STDIN WITH (FORMAT BINARY)`, supply the binary
+header, encoded fields, and trailer. COPY commands take no parameters.
+`DbDataAdapter` supports table filling. `Update` requires caller-supplied
+commands and may require trimming annotations.
 
 ### Bulk load typed rows
 
-`BulkCopyAsync` accepts an `IEnumerable<T>` or `IAsyncEnumerable<T>`. Pair
-each destination column name with a value selector. The provider looks up
-the column types, writes binary COPY framing, and pulls rows as needed.
-Each value's CLR type must be supported by the destination codec.
+Map destination columns to selectors for an `IEnumerable<T>` or
+`IAsyncEnumerable<T>`. The driver looks up the column types and encodes
+compatible values as it pulls rows.
 
 ```csharp
 var loaded = await connection.BulkCopyAsync(
@@ -343,40 +268,30 @@ var loaded = await connection.BulkCopyAsync(
     cancellationToken);
 ```
 
-For a `DataTable`, the overload uses its column names and current field values.
-Deleted rows are skipped. Both `null` and `DBNull.Value` become SQL NULL.
+The `DataTable` overload uses current row values and column names, skipping
+deleted rows. Both `null` and `DBNull.Value` become SQL NULL.
 
 ```csharp
 var loaded = await connection.BulkCopyAsync("public.events", dataTable, cancellationToken);
 ```
 
-Each call uses one COPY statement and the connection's active transaction when
-present. The target schema must stay stable during a load. Cassie applies its
-server-side COPY input limits even though the SDK streams the source.
-Async sources receive the COPY cancellation token. A source and its cleanup
-must cooperate with cancellation for the provider to retire COPY promptly.
+Each call uses one COPY statement and joins the connection's active
+transaction when present. Keep the destination schema stable. Cassie's
+server-side COPY limits still apply. Async sources and cleanup must cooperate
+with cancellation.
 
 ## Product scope
 
-Cassie is a single-node read-model database. Its supported SQL, type, catalog,
-and client workflows follow the Cassie product contract. Distributed SQL, native
-PostgreSQL extension loading, general stored-program execution, triggers,
-replication, and unsupported PostgreSQL forms are outside that contract.
-
-`CassieDiagnostics.ActivitySource` and `CassieDiagnostics.Meter` publish
-connection, query, and streaming COPY activity and duration data. Setting
-`CassieConnection.LoggerFactory` enables lifecycle and failure logs; logs omit
-SQL text, parameter values, credentials, and server error details.
-
-For vectors, REST administration, and authenticated session setup, see the
-[REST guide](rest-client.md). For runnable integration-test configuration, see
-the [live test setup](../test/Cassie.Tests/Live/README.md).
+Cassie is a single-node read-model database. The
+[server feature contract](https://github.com/cntryl/cassie/blob/main/docs/feature-support.md)
+owns SQL, catalog, and wire compatibility. Distributed SQL, native PostgreSQL
+extensions, general stored programs, triggers, and replication fall outside
+the product scope. See [REST](rest-client.md) for administrative workflows and
+[live tests](../test/Cassie.Tests/Live/README.md) for fixture requirements.
 
 ## API stability
 
-The public API is locked. Every public type and member of `Cntryl.Cassie` and
-`Cntryl.Cassie.DependencyInjection` is listed in `PublicAPI.Shipped.txt` next to
-its project, and the build fails if the code and the list disagree. Adding to
-the API means adding the new member to `PublicAPI.Unshipped.txt` in the same
-change; removing or altering a listed member is a breaking change and shows up
-as an edit to the shipped list.
+The build checks public API declarations in the projects'
+`PublicAPI.Shipped.txt` and `PublicAPI.Unshipped.txt` files. Record additions in
+the unshipped list. Removing or changing a shipped signature is a breaking
+change.
