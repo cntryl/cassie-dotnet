@@ -62,10 +62,16 @@ internal sealed class LiveSession : IAsyncDisposable
     }
 
     /// <summary>Creates the probe table with integer and text columns.</summary>
-    public async Task CreateProbeTableAsync()
+    public async Task CreateProbeTableAsync(bool quotedLabel = false)
     {
         using var command = CreateCommand();
         command.CommandText = $"CREATE TABLE {ProbeTable} (id INT4, label TEXT)";
+
+        if (quotedLabel)
+        {
+            command.CommandText = $"CREATE TABLE {ProbeTable} (id INT4, \"Event Label\" TEXT)";
+        }
+
         _ = await command.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
         _createdObjects.Add(CatalogObject.ProbeTable);
     }

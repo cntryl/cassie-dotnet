@@ -165,7 +165,7 @@ points where callers most often depend on exact behavior.
   collection. Parameters are input-only.
 - **`RecordsAffected`** is -1 for statements that report no row count, and the sum
   of the counts otherwise.
-- **Not supported:** output parameters, XML parameters, typed binary `COPY` row encoding,
+- **Not supported:** output parameters, XML parameters,
   `System.Transactions` enlistment, and `CommandBehavior.SchemaOnly` for batches.
   Unsupported operations throw `NotSupportedException` with a message naming the
   feature.
@@ -277,6 +277,37 @@ encodings, and trailer when writing data. COPY does not accept command
 parameters. The provider also supports `DbDataAdapter` table filling;
 `Update` requires caller-supplied modification commands and uses reflection-based
 ADO.NET behavior that may need trimming annotations.
+
+### Bulk load typed rows
+
+`BulkCopyAsync` accepts an `IEnumerable<T>` or `IAsyncEnumerable<T>`. Pair
+each destination column name with a value selector. The provider looks up
+the column types, writes binary COPY framing, and pulls rows as needed.
+Each value's CLR type must be supported by the destination codec.
+
+```csharp
+var loaded = await connection.BulkCopyAsync(
+    "public.events",
+    events,
+    [
+        ("id", static item => item.Id),
+        ("event_type", static item => item.EventType)
+    ],
+    cancellationToken);
+```
+
+For a `DataTable`, the overload uses its column names and current field values.
+Deleted rows are skipped. Both `null` and `DBNull.Value` become SQL NULL.
+
+```csharp
+var loaded = await connection.BulkCopyAsync("public.events", dataTable, cancellationToken);
+```
+
+Each call uses one COPY statement and the connection's active transaction when
+present. The target schema must stay stable during a load. Cassie applies its
+server-side COPY input limits even though the SDK streams the source.
+Async sources receive the COPY cancellation token. A source and its cleanup
+must cooperate with cancellation for the provider to retire COPY promptly.
 
 ## Product scope
 

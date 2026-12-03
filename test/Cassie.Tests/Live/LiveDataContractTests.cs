@@ -1,10 +1,14 @@
 using System.Data;
 using System.Data.Common;
+using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text;
 using Cntryl.Cassie.Commands;
 using Cntryl.Cassie.Connection;
 using Cntryl.Cassie.Data;
+using Cntryl.Cassie.Diagnostics;
+using Cntryl.Cassie.Types;
 using Xunit;
 
 namespace Cntryl.Cassie.Tests.Live;
@@ -90,6 +94,221 @@ public sealed class LiveDataContractTests : IAsyncLifetime
         using var verify = _live.CreateCommand();
         verify.CommandText = $"SELECT label FROM {LiveSession.ProbeTable} WHERE id = 3";
         Assert.Equal("gamma", await verify.ExecuteScalarAsync(TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task ShouldLoadTypedSourcesGivenRowsWhenBinaryCopyRuns()
+    {
+        // Arrange
+        var cancellationToken = TestContext.Current.CancellationToken;
+        await _live.CreateProbeTableAsync(quotedLabel: true);
+        using DataTable table = new() { Locale = CultureInfo.InvariantCulture };
+        _ = table.Columns.Add("id", typeof(int));
+        _ = table.Columns.Add("Event Label", typeof(string));
+        _ = table.Rows.Add(5, "café");
+        _ = table.Rows.Add(6, DBNull.Value);
+        var deleted = table.Rows.Add(7, "deleted");
+        table.AcceptChanges();
+        deleted.Delete();
+        (int Id, string? Label)[] rows = [(1, "one"), (2, null)];
+        (string Column, Func<(int Id, string? Label), object?> Value)[] columns =
+            [("Event Label", static item => item.Label), ("id", static item => item.Id)];
+
+        // Act
+        var syncCount = await _live.Connection.BulkCopyAsync($"public.{LiveSession.ProbeTable}", rows, columns,
+            cancellationToken);
+        var asyncCount = await _live.Connection.BulkCopyAsync(LiveSession.ProbeTable, GetAsyncRowsAsync(), columns,
+            cancellationToken);
+        var tableCount = await _live.Connection.BulkCopyAsync(LiveSession.ProbeTable, table,
+            cancellationToken: cancellationToken);
+
+        // Assert
+        Assert.Equal(2, syncCount);
+        Assert.Equal(2, asyncCount);
+        Assert.Equal(2, tableCount);
+        using var check = _live.CreateCommand();
+        check.CommandText = $"SELECT id, \"Event Label\" FROM {LiveSession.ProbeTable} ORDER BY id";
+        await using var reader = await check.ExecuteReaderAsync(cancellationToken);
+        List<(int Id, string? Label)> actual = [];
+
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var missingLabel = await reader.IsDBNullAsync(1, cancellationToken);
+            actual.Add((reader.GetInt32(0), missingLabel ? null : reader.GetString(1)));
+        }
+
+        Assert.Equal([(1, "one"), (2, null), (3, "three"), (4, null), (5, "café"), (6, null)], actual);
+    }
+
+    [Fact]
+    public async Task ShouldLoadVectorRowsGivenInstalledExtensionWhenTypedBulkLoadRuns()
+    {
+        // Arrange
+        var cancellationToken = TestContext.Current.CancellationToken;
+        await _live.CreateProbeTableAsync();
+        using var command = _live.CreateCommand();
+        command.CommandText = "CREATE EXTENSION IF NOT EXISTS vector";
+        _ = await command.ExecuteNonQueryAsync(cancellationToken);
+        command.CommandText = $"ALTER TABLE {LiveSession.ProbeTable} ADD COLUMN embedding VECTOR(3)";
+        _ = await command.ExecuteNonQueryAsync(cancellationToken);
+        CassieVector[] vectors = [new(1f, 2f, 3f)];
+
+        // Act
+        var copied = await _live.Connection.BulkCopyAsync(LiveSession.ProbeTable, vectors,
+            [("id", static _ => 1), ("embedding", static value => value)], cancellationToken);
+        command.CommandText = $"SELECT embedding FROM {LiveSession.ProbeTable}";
+        command.BinaryResults = true;
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+
+        // Assert
+        Assert.Equal(1, copied);
+        Assert.True(await reader.ReadAsync(cancellationToken));
+        var vector = await reader.GetFieldValueAsync<CassieVector>(0, cancellationToken);
+        Assert.Equal(vectors[0].Values, vector.Values);
+    }
+
+    [Fact]
+    public async Task ShouldDiscardTypedBulkLoadGivenBadRowAfterFirstChunkWhenSourceEncodingFails()
+    {
+        // Arrange
+        var cancellationToken = TestContext.Current.CancellationToken;
+        await _live.CreateProbeTableAsync();
+        object[] ids = [1, 2, 2.5f];
+
+        // Act
+        _ = await Assert.ThrowsAsync<ArgumentException>(() =>
+            _live.Connection.BulkCopyAsync(LiveSession.ProbeTable, ids,
+                [("id", static item => item), ("label", static item => item is 1 ? "complete first row" : new string('x', 70_000))],
+                cancellationToken));
+
+        // Assert
+        using var check = _live.CreateCommand();
+        check.CommandText = $"SELECT count(*) FROM {LiveSession.ProbeTable}";
+        Assert.Equal(0L, await check.ExecuteScalarAsync(cancellationToken));
+    }
+
+    private static async IAsyncEnumerable<(int Id, string? Label)> GetAsyncRowsAsync()
+    {
+        yield return (3, "three");
+        await Task.Yield();
+        yield return (4, null);
+    }
+
+    [Fact]
+    public async Task ShouldDiscardTypedBulkLoadGivenSourceDisposalFailureWhenEnumerationEnds()
+    {
+        // Arrange
+        var cancellationToken = TestContext.Current.CancellationToken;
+        await _live.CreateProbeTableAsync();
+
+        // Act
+        var failure = await Assert.ThrowsAsync<IOException>(() => _live.Connection.BulkCopyAsync(
+            LiveSession.ProbeTable, new RowsWithFailedDisposal(), [("id", static item => item)], cancellationToken));
+        using var command = _live.CreateCommand();
+        command.CommandText = $"SELECT count(*) FROM {LiveSession.ProbeTable}";
+        var count = await command.ExecuteScalarAsync(cancellationToken);
+
+        // Assert
+        Assert.Equal("fixture source cleanup failed", failure.Message);
+        Assert.Equal(0L, count);
+    }
+
+    [Fact]
+    public async Task ShouldKeepReplacementSessionUsableGivenReopenAfterDestinationLookupWhenTypedCopyStarts()
+    {
+        // Arrange
+        var cancellationToken = TestContext.Current.CancellationToken;
+        await _live.CreateProbeTableAsync();
+        var connection = _live.Connection;
+        var reopened = 0;
+        using Activity parent = new("copy-fixture");
+        _ = parent.SetIdFormat(ActivityIdFormat.W3C).Start();
+        using ActivityListener listener = new()
+        {
+            ShouldListenTo = static source => source.Name == CassieDiagnostics.Name,
+            Sample = static (ref _) => ActivitySamplingResult.AllData,
+            ActivityStopped = activity =>
+            {
+                if (activity.OperationName == "cassie.query" && activity.ParentSpanId == parent.SpanId &&
+                    Interlocked.Exchange(ref reopened, 1) == 0)
+                {
+                    connection.Close();
+                    connection.Open();
+                }
+            }
+        };
+        ActivitySource.AddActivityListener(listener);
+        int[] rows = [1];
+
+        // Act
+        var error = await Record.ExceptionAsync(() => connection.BulkCopyAsync(
+            LiveSession.ProbeTable, rows, [("id", static item => item)], cancellationToken));
+
+        // Assert
+        Assert.Equal(1, reopened);
+        _ = Assert.IsType<InvalidOperationException>(error);
+        using var check = _live.CreateCommand();
+        check.CommandText = $"SELECT count(*) FROM {LiveSession.ProbeTable}";
+        Assert.Equal(0L, await check.ExecuteScalarAsync(cancellationToken));
+    }
+
+    [Fact]
+    public async Task ShouldDiscardTypedBulkLoadGivenAsyncSourceWaitingWhenCanceled()
+    {
+        // Arrange
+        var cancellationToken = TestContext.Current.CancellationToken;
+        await _live.CreateProbeTableAsync();
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        TaskCompletionSource waitingForSource = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var copying = _live.Connection.BulkCopyAsync(LiveSession.ProbeTable,
+            GetWaitingRowsAsync(waitingForSource, cancellationToken),
+            [("id", static item => item.Id), ("label", static item => item.Label)], cancel.Token);
+        await waitingForSource.Task.WaitAsync(cancellationToken);
+
+        // Act
+        await cancel.CancelAsync();
+        _ = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => copying);
+
+        // Assert
+        using var check = _live.CreateCommand();
+        check.CommandText = $"SELECT count(*) FROM {LiveSession.ProbeTable}";
+        Assert.Equal(0L, await check.ExecuteScalarAsync(cancellationToken));
+    }
+
+    private static async IAsyncEnumerable<(int Id, string Label)> GetWaitingRowsAsync(
+        TaskCompletionSource waitingForSource,
+        [EnumeratorCancellation] CancellationToken cancellationToken = default
+    )
+    {
+        yield return (1, "complete first row");
+        yield return (2, new string('x', 70_000));
+        waitingForSource.SetResult();
+        await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+    }
+
+    private sealed class RowsWithFailedDisposal : IAsyncEnumerable<int>, IAsyncEnumerator<int>
+    {
+        private bool _yielded;
+
+        public int Current => 1;
+
+        public IAsyncEnumerator<int> GetAsyncEnumerator(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return this;
+        }
+
+        public ValueTask<bool> MoveNextAsync()
+        {
+            var hasRow = !_yielded;
+            _yielded = true;
+            return ValueTask.FromResult(hasRow);
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            return ValueTask.FromException(new IOException("fixture source cleanup failed"));
+        }
     }
 
     [Fact]
