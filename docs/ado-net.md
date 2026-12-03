@@ -18,6 +18,10 @@ cleartext fallback if the server declines TLS; `SSL Mode=Disable` opts out.
 Cassie's current authentication contract uses a cleartext password inside the
 TLS connection; SCRAM is not supported.
 
+When Cassie rejects startup at capacity, it can return `53300`. The provider
+exposes a transient `CassieException` for this case with static passwords and
+password providers. Callback-path error details remain redacted.
+
 Pooling is on by default. `Maximum Pool Size` defaults to 100. Returned sessions
 are reset with `DISCARD ALL`; set `Pooling=false` to disable pooling. `Options`
 passes startup settings such as `-c TimeZone=UTC` to Cassie.
@@ -50,6 +54,8 @@ allowed range, fails when the connection opens rather than being ignored.
 | `Command Timeout` | `30` | Default command timeout in seconds; 0 disables it. |
 | `Application Name` | `Cassie .NET` | Client application name reported to the server. |
 | `Options` | empty | Startup options, such as `-c TimeZone=UTC`. |
+| `Protocol Version` | `3.0` | Requires pgwire 3.0 or 3.2. With a server that supports 3.2, selecting it enables the server's longer cancellation keys. An explicit request for 3.2 fails if the server selects a lower version. |
+| `Trace Context` | `false` | Propagates W3C trace context on supported query paths. |
 | `Pooling` | `true` | Whether physical connections are pooled. |
 | `Maximum Pool Size` | `100` | Physical connections per pool, 1 to 1000. |
 | `Connection Idle Lifetime` | `300` | Seconds an idle pooled session is kept; 0 disables the limit. |
@@ -88,7 +94,9 @@ choice for one parameter: `Auto` (the default), `Text`, or `Binary`. Requesting
 
 Async connection, command, reader, transaction, and COPY methods support
 cancellation. The reader drains results when it closes so the connection can be
-reused. Extended queries fetch up to 128 rows per portal request. `GetStream`
+reused. Extended queries fetch up to 128 rows per portal request by default.
+Paged `RETURNING` reports the complete mutation count after the reader drains.
+A zero-column result can still have rows. `GetStream`
 and `GetTextReader` wrap values already buffered for the current row; they do not
 stream individual fields directly from the socket.
 
@@ -98,10 +106,11 @@ remain unknown when they are absent from the server's row description.
 
 ## Transactions
 
-`BeginTransaction` and `BeginTransactionAsync` start a `READ COMMITTED`
-transaction; `IsolationLevel.Unspecified` means the same. Other isolation levels
-throw `NotSupportedException`. A connection has at most one active transaction,
-and a command that names a transaction must name the connection's active one.
+`BeginTransaction` and `BeginTransactionAsync` use `READ COMMITTED` by default.
+`IsolationLevel.RepeatableRead` and `IsolationLevel.Snapshot` both select
+Cassie's `REPEATABLE READ` isolation. Other levels throw
+`NotSupportedException`. A connection has at most one active transaction.
+A command that names a transaction must name the connection's active one.
 
 Savepoints are supported (`SupportsSavepoints` is `true`) through `Save`,
 `Rollback(name)`, and `Release`, with async counterparts. `Commit` and
@@ -111,6 +120,16 @@ owns the connection or the server cannot confirm rollback, disposal closes the
 physical connection. Returning a pooled connection also rolls back any active
 transaction before reuse. `Connection` returns `null` once the transaction ends
 or the connection closes.
+
+Cassie's buffered write policy acknowledges commit before a synchronous
+durability fence. Keep projection writes and their Cassie checkpoint in the
+same transaction. Recover from the stored checkpoint and retain the upstream
+events needed to replay after recovery. [Cassie write recovery contract](https://github.com/cntryl/cassie/blob/main/docs/sql-replayable-transaction-contract.md#durability-and-recovery)
+
+`IsTransient` describes a fault category. Application retry decisions also
+depend on whether the request was dispatched and whether replay is safe. If a
+connection closes before commit is confirmed, reconcile using application
+state or an idempotency key before repeating the transaction.
 
 ## Contract details
 
@@ -213,19 +232,32 @@ The provider reports through the standard .NET diagnostics types, all named
   `cassie.<operation>` for connection, batch, and COPY operations. SQL operations use
   `<operation> <collection>` where the collection can be inferred safely, for example
   `SELECT ledger`. Activities carry `db.system.name=cassie`, `db.operation.name`,
-  `db.collection.name`, and server tags where known. A failed operation
-  sets the error status with the exception type name.
+  `db.collection.name`, a structural `db.query.summary`, the database namespace,
+  and server address and port where available. Query spans include the number
+  of received rows. Failed operations record the SQLSTATE when available
+  and use it as the error type.
+  Transaction begin, commit, and rollback spans include the effective isolation
+  in `cassie.transaction.isolation_level`.
 - **Metrics.** `CassieDiagnostics.Meter` publishes the counter
   `cassie.client.operations` and the histogram `cassie.client.operation.duration`
   (milliseconds), plus `db.client.operation.duration` (seconds). Legacy provider metrics
   and semantic-convention tags include `db.system`, `db.operation`, `db.system.name`,
   `db.operation.name`, and `outcome` (`success` or `error`).
+  Pool instruments report `db.client.connection.count` (idle and used slots),
+  `db.client.connection.max`, and `db.client.connection.wait_time` in seconds.
 - **Logging.** Set `CassieConnection.LoggerFactory` or
   `CassieDataSource.LoggerFactory` to receive connection opened and closed events
   at Information and operation failures at Warning.
 
 SQL text, parameter values, credentials, and server error details are never
 written to activities, metrics, or logs.
+
+With OpenTelemetry, register `CassieDiagnostics.Name` with the tracer builder's
+`AddSource` and the meter builder's `AddMeter`. Enable `Trace Context=true` to
+join the server span to the current W3C trace. Standalone Simple Query uses a
+leading trace comment. Extended execution sends its parent only when Cassie
+announces support for the prepared-query carrier at startup. Each command in
+an opted-in batch uses the batch's client span as its parent.
 
 ## Values and COPY
 

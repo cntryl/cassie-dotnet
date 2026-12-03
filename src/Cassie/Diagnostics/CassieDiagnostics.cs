@@ -1,3 +1,4 @@
+using System.Data;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using Microsoft.Extensions.Logging;
@@ -45,9 +46,37 @@ public static class CassieDiagnostics
         }
     }
 
-    internal static async Task ObserveAsync(string operation, Func<Task> action, ILogger? logger = null)
+    internal static Task ObserveTransactionAsync(
+        string command,
+        IsolationLevel isolation,
+        Func<Task> action,
+        ILogger? logger
+    )
+    {
+        var span = command switch
+        {
+            "BEGIN" => "transaction.begin",
+            "COMMIT" => "transaction.commit",
+            _ => "transaction.rollback"
+        };
+        return ObserveAsync(span, action, logger, command, isolation);
+    }
+
+    internal static async Task ObserveAsync(
+        string operation,
+        Func<Task> action,
+        ILogger? logger = null,
+        string? transactionCommand = null,
+        IsolationLevel isolation = IsolationLevel.Unspecified
+    )
     {
         using var scope = StartOperation(operation);
+
+        if (transactionCommand is not null)
+        {
+            scope.SetTransactionDetails(transactionCommand, isolation);
+        }
+
 
         try
         {
@@ -66,6 +95,12 @@ public static class CassieDiagnostics
         private readonly Lock _gate = new();
         private readonly string _operation;
         private readonly long _startedAt = Stopwatch.GetTimestamp();
+        private string _operationName;
+        private string? _collection;
+        private string? _address;
+        private string? _errorType;
+        private string? _sqlState;
+        private long _returnedRows;
         private bool _disposed;
         private bool _failed;
         private bool _failureLogged;
@@ -73,78 +108,56 @@ public static class CassieDiagnostics
         internal OperationScope(string operation)
         {
             _operation = operation;
+            _operationName = operation.ToUpperInvariant();
             _activity = ActivitySource.StartActivity($"cassie.{operation}", ActivityKind.Client);
             _ = _activity?.SetTag("db.system", "cassie");
             _ = _activity?.SetTag("db.system.name", "cassie");
             _ = _activity?.SetTag("db.operation", operation);
-            _ = _activity?.SetTag("db.operation.name", operation.ToUpperInvariant());
+            _ = _activity?.SetTag("db.operation.name", _operationName);
         }
 
-        internal void SetQueryDetails(string sql, string? serverAddress, int? serverPort)
+        internal bool ShouldDescribeQuery => _activity?.IsAllDataRequested == true || SemanticDuration.Enabled;
+
+        internal bool ObserveRows => _activity?.IsAllDataRequested == true && _operation == "query";
+
+        internal void RecordReturnedRow()
         {
-            if (_activity is null)
+            _returnedRows++;
+        }
+
+        internal string? GetTraceComment()
+        {
+            var activity = _activity ?? Activity.Current;
+            return activity is { IdFormat: ActivityIdFormat.W3C, Id: { Length: 55 } parent }
+                ? $"/*traceparent='{parent}'*/"
+                : null;
+        }
+
+        internal void SetQueryDetails(string sql, string? serverAddress, int? serverPort, string? database = null)
+        {
+            var summary = SqlQuerySummary.Read(sql);
+            _operationName = summary.Operation;
+            _collection = summary.Collection;
+            _address = serverAddress;
+
+            if (_activity is { IsAllDataRequested: true })
             {
-                return;
-            }
-
-            var operation = GetSqlOperation(sql);
-            var collection = GetCollectionName(sql);
-            var name = collection is null ? operation : $"{operation} {collection}";
-
-            _activity.DisplayName = name;
-            _ = _activity.SetTag("db.operation.name", operation);
-            _ = _activity.SetTag("db.collection.name", collection);
-
-            if (serverAddress is not null)
-            {
+                _activity.DisplayName = summary.DisplayName;
+                _ = _activity.SetTag("db.operation.name", _operationName);
+                _ = _activity.SetTag("db.collection.name", _collection);
+                _ = _activity.SetTag("db.query.summary", summary.DisplayName);
+                _ = _activity.SetTag("db.namespace", database);
                 _ = _activity.SetTag("server.address", serverAddress);
-            }
-
-            if (serverPort is not null)
-            {
-                _ = _activity.SetTag("server.port", serverPort.Value);
+                _ = _activity.SetTag("server.port", serverPort);
             }
         }
 
-        private static string GetSqlOperation(string sql)
+        internal void SetTransactionDetails(string command, IsolationLevel isolation)
         {
-            var trimmed = sql.TrimStart();
-            var separator = trimmed.IndexOfAny([' ', '\t', '\r', '\n']);
-            var token = separator >= 0 ? trimmed[..separator] : trimmed;
-
-            return token.ToUpperInvariant() switch
-            {
-                "SELECT" or "INSERT" or "UPDATE" or "DELETE" or "COPY" or "BEGIN" or "COMMIT" or "ROLLBACK"
-                    => token.ToUpperInvariant(),
-                _ => "QUERY"
-            };
-        }
-
-        private static string? GetCollectionName(string sql)
-        {
-            if (GetSqlOperation(sql) is "COPY")
-            {
-                return null;
-            }
-
-            char[] separators = [' ', '\t', '\r', '\n', ',', '(', ')', ';'];
-            var words = sql.Split(separators,
-                StringSplitOptions.RemoveEmptyEntries);
-
-            for (var index = 0; index < words.Length - 1; index++)
-            {
-                if (words[index].Equals("FROM", StringComparison.OrdinalIgnoreCase)
-                    || words[index].Equals("INTO", StringComparison.OrdinalIgnoreCase)
-                    || words[index].Equals("UPDATE", StringComparison.OrdinalIgnoreCase)
-                    || words[index].Equals("TABLE", StringComparison.OrdinalIgnoreCase))
-                {
-                    var candidate = words[index + 1].Trim('"');
-                    return candidate;
-                }
-
-            }
-
-            return null;
+            _operationName = command;
+            _ = _activity?.SetTag("db.operation.name", command);
+            _ = _activity?.SetTag("cassie.transaction.isolation_level",
+                isolation is IsolationLevel.RepeatableRead or IsolationLevel.Snapshot ? "repeatable_read" : "read_committed");
         }
 
         public void Dispose()
@@ -161,20 +174,48 @@ public static class CassieDiagnostics
                 outcome = _failed ? "error" : "success";
             }
 
-            KeyValuePair<string, object?>[] tags =
-            [
-                new("db.system", "cassie"),
-                new("db.operation", _operation),
-                new("outcome", outcome)
-            ];
-            Operations.Add(1, tags);
-            Duration.Record(Stopwatch.GetElapsedTime(_startedAt).TotalMilliseconds, tags);
-            SemanticDuration.Record(
-                Stopwatch.GetElapsedTime(_startedAt).TotalSeconds,
-                new("db.system.name", "cassie"),
-                new("db.operation.name", _operation.ToUpperInvariant()),
-                new("outcome", outcome));
+            if (Operations.Enabled || Duration.Enabled)
+            {
+                TagList tags = new()
+                {
+                    { "db.system", "cassie" },
+                    { "db.operation", _operation },
+                    { "outcome", outcome }
+                };
+                Operations.Add(1, tags);
+                Duration.Record(Stopwatch.GetElapsedTime(_startedAt).TotalMilliseconds, tags);
+            }
+
+
+            if (SemanticDuration.Enabled)
+            {
+                TagList tags = new()
+                {
+                    { "db.system.name", "cassie" },
+                    { "db.operation.name", _operationName },
+                    { "outcome", outcome }
+                };
+                AddTag(ref tags, "db.collection.name", _collection);
+                AddTag(ref tags, "server.address", _address);
+                AddTag(ref tags, "error.type", _errorType);
+                SemanticDuration.Record(Stopwatch.GetElapsedTime(_startedAt).TotalSeconds, tags);
+            }
+
+
+            if (ObserveRows && outcome == "success")
+            {
+                _ = _activity?.SetTag("db.response.returned_rows", _returnedRows);
+            }
+
             _activity?.Dispose();
+        }
+
+        private static void AddTag(ref TagList tags, string name, string? value)
+        {
+            if (value is not null)
+            {
+                tags.Add(name, value);
+            }
         }
 
         internal void Fail(Exception exception, ILogger? logger = null)
@@ -188,7 +229,15 @@ public static class CassieDiagnostics
                 }
 
                 _failed = true;
-                _ = _activity?.SetStatus(ActivityStatusCode.Error, exception.GetType().Name);
+                var sqlState = exception is CassieException { SqlState: { Length: 5 } state } &&
+                               state.All(static character => character is (>= '0' and <= '9') or (>= 'A' and <= 'Z'))
+                    ? state
+                    : null;
+                _sqlState ??= sqlState;
+                _errorType = _sqlState ?? exception.GetType().Name;
+                _ = _activity?.SetStatus(ActivityStatusCode.Error, _errorType);
+                _ = _activity?.SetTag("error.type", _errorType);
+                _ = _activity?.SetTag("db.response.status_code", _sqlState);
 
                 if (logger is not null && !_failureLogged)
                 {

@@ -61,6 +61,8 @@ public sealed class CassieDataReader : DbDataReader, IDbColumnSchemaGenerator
     private bool _prefetchedRow;
     private object?[] _rawValues = [];
     private int _recordsAffected = -1;
+    private long _portalRowsReceived;
+    private bool _portalSuspended;
     private bool _resultEnded;
     private byte[]? _rowPayload;
     private int _rowsReadCurrentResult;
@@ -111,7 +113,7 @@ public sealed class CassieDataReader : DbDataReader, IDbColumnSchemaGenerator
             }
 
 
-            if (_columns.Count == 0)
+            if (!_hasCurrentResult)
             {
                 _hasRowsKnown = true;
                 return false;
@@ -163,7 +165,7 @@ public sealed class CassieDataReader : DbDataReader, IDbColumnSchemaGenerator
 
     private async Task InitializeCoreAsync(CancellationToken cancellationToken)
     {
-        while (_columns.Count == 0 && !_complete)
+        while (!_hasCurrentResult && !_complete)
         {
             var (tag, payload) = await ReadQueryFrameAsync(cancellationToken).ConfigureAwait(false);
 
@@ -836,7 +838,7 @@ public sealed class CassieDataReader : DbDataReader, IDbColumnSchemaGenerator
     public override DataTable? GetSchemaTable()
     {
         EnsureOpen();
-        return _columns.Count == 0 ? null : ReaderSchema.CreateTable(_columns);
+        return _hasCurrentResult ? ReaderSchema.CreateTable(_columns) : null;
     }
 
     /// <summary>
@@ -1343,6 +1345,10 @@ public sealed class CassieDataReader : DbDataReader, IDbColumnSchemaGenerator
             {
                 ParseParameterStatus(payload);
             }
+            else if (propagateServerError && _portalPageFrames is not null && tag == (byte)'C')
+            {
+                ParseCommandComplete(payload);
+            }
             else if (tag == (byte)'s')
             {
                 throw new IOException(UnexpectedSuspendedPortalMessage);
@@ -1372,9 +1378,27 @@ public sealed class CassieDataReader : DbDataReader, IDbColumnSchemaGenerator
         bool allowAbortOnCancellation = false
     )
     {
-        return _portalPageFrames is null
+        var frame = _portalPageFrames is null
             ? _cancellation.ReadFrameAsync(cancellationToken, allowAbortOnCancellation)
             : ReadQueryFrameWithProtocolHandlingAsync(allowAbortOnCancellation, cancellationToken);
+        return _operationScope is { ObserveRows: true } operation
+            ? ObserveQueryFrameAsync(frame, operation)
+            : frame;
+    }
+
+    private static async ValueTask<(byte Tag, byte[] Payload)> ObserveQueryFrameAsync(
+        ValueTask<(byte Tag, byte[] Payload)> frame,
+        CassieDiagnostics.OperationScope operation
+    )
+    {
+        var result = await frame.ConfigureAwait(false);
+
+        if (result.Tag == (byte)'D')
+        {
+            operation.RecordReturnedRow();
+        }
+
+        return result;
     }
 
     private async ValueTask<(byte Tag, byte[] Payload)> ReadQueryFrameWithProtocolHandlingAsync(
@@ -1394,8 +1418,15 @@ public sealed class CassieDataReader : DbDataReader, IDbColumnSchemaGenerator
                     throw new IOException(UnexpectedSuspendedPortalMessage);
                 }
 
+                _portalSuspended = true;
                 await WritePortalPageAsync(cancellationToken).ConfigureAwait(false);
                 continue;
+            }
+
+
+            if (tag == (byte)'D')
+            {
+                _portalRowsReceived++;
             }
 
 
@@ -1608,7 +1639,9 @@ public sealed class CassieDataReader : DbDataReader, IDbColumnSchemaGenerator
 
         if (tag.CountsRecords)
         {
-            _recordsAffected = _recordsAffected < 0 ? tag.RowCount : checked(_recordsAffected + tag.RowCount);
+            // A resumed RETURNING portal reports only the final Execute's count on current servers.
+            var count = _portalSuspended ? checked((int)_portalRowsReceived) : tag.RowCount;
+            _recordsAffected = _recordsAffected < 0 ? count : checked(_recordsAffected + count);
         }
 
 

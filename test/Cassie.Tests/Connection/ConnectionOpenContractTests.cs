@@ -10,6 +10,78 @@ namespace Cntryl.Cassie.Tests.Connection;
 
 public sealed class ConnectionOpenContractTests
 {
+    [Theory]
+    [InlineData("", 0x00030000, 4)]
+    [InlineData(";Protocol Version=3.2", 0x00030002, 32)]
+    [InlineData(";Protocol Version=3.2", 0x00030002, 256)]
+    public async Task ShouldForwardWholeCancellationKeyGivenStartupVersionWhenCommandIsCanceled(
+        string protocol,
+        int version,
+        int keyLength
+    )
+    {
+        // Arrange
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var key = Enumerable.Range(0, keyLength).Select(static value => (byte)value).ToArray();
+        using TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        TaskCompletionSource queryReceived = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var peer = Task.Run(async () =>
+            await ServeCancelableSessionAsync(listener, version, key, queryReceived, cancellationToken),
+            cancellationToken);
+        await using CassieConnection connection = new()
+        {
+            ConnectionString =
+                $"Host=127.0.0.1;Port={port};Database=ledger;Username=app;SSL Mode=Disable;Timeout=3;Pooling=false{protocol}"
+        };
+        await connection.OpenAsync(cancellationToken);
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT 1";
+        var pending = command.ExecuteScalarAsync(cancellationToken);
+        await queryReceived.Task.WaitAsync(TimeSpan.FromSeconds(3), cancellationToken);
+
+        // Act
+        command.Cancel();
+
+        // Assert
+        var error = await Assert.ThrowsAsync<CassieException>(() => pending);
+        Assert.Equal("57014", error.SqlState);
+        await peer;
+    }
+
+    [Fact]
+    public async Task ShouldRejectDowngradeGivenExplicitVersion32WhenServerNegotiatesVersion30()
+    {
+        // Arrange
+        var cancellationToken = TestContext.Current.CancellationToken;
+        using TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var peer = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync(cancellationToken);
+            var stream = client.GetStream();
+            var startup = new byte[8];
+            await stream.ReadExactlyAsync(startup, cancellationToken);
+            await ReadStartupPacketAsync(stream, startup);
+            Assert.Equal(0x00030002, BinaryPrimitives.ReadInt32BigEndian(startup.AsSpan(4)));
+            await WriteFrameAsync(stream, (byte)'v', [0, 3, 0, 0, 0, 0, 0, 0]);
+        }, cancellationToken);
+        await using CassieConnection connection = new()
+        {
+            ConnectionString =
+                $"Host=127.0.0.1;Port={port};Database=ledger;Username=app;SSL Mode=Disable;Timeout=3;Pooling=false;Protocol Version=3.2"
+        };
+
+        // Act
+        var error = await Assert.ThrowsAsync<NotSupportedException>(() => connection.OpenAsync(cancellationToken));
+
+        // Assert
+        Assert.Contains("3.2", error.Message, StringComparison.Ordinal);
+        await peer;
+    }
+
     [Fact]
     public async Task ShouldAuthenticateGivenCleartextChallengeWhenConnectionOpens()
     {
@@ -113,6 +185,40 @@ public sealed class ConnectionOpenContractTests
         // Assert
         Assert.Equal("28P01", exception.SqlState);
         await peer;
+    }
+
+    private static async Task ServeCancelableSessionAsync(
+        TcpListener listener,
+        int version,
+        byte[] key,
+        TaskCompletionSource queryReceived,
+        CancellationToken cancellationToken
+    )
+    {
+        using var client = await listener.AcceptTcpClientAsync(cancellationToken);
+        var stream = client.GetStream();
+        var startup = new byte[8];
+        await stream.ReadExactlyAsync(startup, cancellationToken);
+        await ReadStartupPacketAsync(stream, startup);
+        Assert.Equal(version, BinaryPrimitives.ReadInt32BigEndian(startup.AsSpan(4)));
+        await WriteFrameAsync(stream, (byte)'R', [0, 0, 0, 0]);
+        await WriteFrameAsync(stream, (byte)'K', [0, 0, 0, 42, .. key]);
+        await WriteFrameAsync(stream, (byte)'Z', [(byte)'I']);
+        Assert.Equal((byte)'Q', (await ReadFrontendFrameAsync(stream))[0]);
+        queryReceived.SetResult();
+
+        using (var cancel = await listener.AcceptTcpClientAsync(cancellationToken))
+        {
+            var packet = new byte[12 + key.Length];
+            await cancel.GetStream().ReadExactlyAsync(packet, cancellationToken);
+            Assert.Equal(packet.Length, BinaryPrimitives.ReadInt32BigEndian(packet));
+            Assert.Equal(80877102, BinaryPrimitives.ReadInt32BigEndian(packet.AsSpan(4)));
+            Assert.Equal(42, BinaryPrimitives.ReadInt32BigEndian(packet.AsSpan(8)));
+            Assert.Equal(key, packet[12..]);
+        }
+
+        await WriteFrameAsync(stream, (byte)'E', "SERROR\0C57014\0Mquery canceled\0\0"u8.ToArray());
+        await WriteFrameAsync(stream, (byte)'Z', [(byte)'I']);
     }
 
     private static async Task<Dictionary<string, string>> ReadStartupParametersAsync(NetworkStream stream)

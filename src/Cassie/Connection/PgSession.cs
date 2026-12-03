@@ -13,7 +13,8 @@ internal sealed class PgSession(DateStyleTracker dateStyle, long createdTimestam
     internal Stream Stream { get; private set; } = Stream.Null;
     internal string ServerVersion { get; private set; } = string.Empty;
     internal int BackendProcessId { get; private set; }
-    internal int BackendSecretKey { get; private set; }
+    internal ReadOnlyMemory<byte> BackendSecretKey { get; private set; }
+    internal bool SupportsTraceContext { get; private set; }
     internal DateStyleTracker DateStyle { get; } = dateStyle;
     internal HashSet<string>? StatementsToClose { get; set; }
     internal int? VectorOid { get; set; }
@@ -37,7 +38,7 @@ internal sealed class PgSession(DateStyleTracker dateStyle, long createdTimestam
     }
 
     /// <summary>Gets whether the server can be asked to cancel the running statement.</summary>
-    internal bool CanCancel => BackendProcessId != 0 && BackendSecretKey != 0;
+    internal bool CanCancel => BackendProcessId != 0 && !BackendSecretKey.IsEmpty;
 
     public async ValueTask DisposeAsync()
     {
@@ -90,11 +91,17 @@ internal sealed class PgSession(DateStyleTracker dateStyle, long createdTimestam
     }
 
     /// <summary>Records what the server reported during startup.</summary>
-    internal void Identify(string serverVersion, int backendProcessId, int backendSecretKey)
+    internal void Identify(
+        string serverVersion,
+        int backendProcessId,
+        ReadOnlyMemory<byte> backendSecretKey,
+        bool supportsTraceContext
+    )
     {
         ServerVersion = serverVersion;
         BackendProcessId = backendProcessId;
         BackendSecretKey = backendSecretKey;
+        SupportsTraceContext = supportsTraceContext;
     }
 
     internal ValueTask<(byte Tag, byte[] Payload)> ReadFrameAsync(CancellationToken cancellationToken)

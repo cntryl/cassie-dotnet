@@ -8,6 +8,7 @@ internal static class BackendMessage
     public const byte NotificationResponse = (byte)'A';
     public const byte Authentication = (byte)'R';
     public const byte BackendKeyData = (byte)'K';
+    public const byte NegotiateProtocolVersion = (byte)'v';
     public const byte ParameterStatus = (byte)'S';
     public const byte ReadyForQuery = (byte)'Z';
     public const byte RowDescription = (byte)'T';

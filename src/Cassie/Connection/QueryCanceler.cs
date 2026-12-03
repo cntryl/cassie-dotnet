@@ -1,5 +1,6 @@
 using System.Net.Sockets;
 using System.Security.Authentication;
+using System.Security.Cryptography;
 using Cntryl.Cassie.Protocol;
 
 namespace Cntryl.Cassie.Connection;
@@ -11,7 +12,7 @@ internal static class QueryCanceler
     public static async Task<bool> SendAsync(
         CassieConnectionStringBuilder settings,
         int backendProcessId,
-        int backendSecretKey,
+        ReadOnlyMemory<byte> backendSecretKey,
         TimeProvider clock
     )
     {
@@ -25,12 +26,12 @@ internal static class QueryCanceler
     public static Task<bool> SendAsync(
         CassieConnectionStringBuilder settings,
         int backendProcessId,
-        int backendSecretKey,
+        ReadOnlyMemory<byte> backendSecretKey,
         CancellationToken cancellationToken
     )
     {
         ArgumentNullException.ThrowIfNull(settings);
-        var packet = SessionMessages.CancelRequest(backendProcessId, backendSecretKey);
+        var packet = SessionMessages.CancelRequest(backendProcessId, backendSecretKey.Span);
         return SendCoreAsync(settings, packet, cancellationToken);
     }
 
@@ -64,6 +65,10 @@ internal static class QueryCanceler
         catch (Exception exception) when (IsSendFailure(exception))
         {
             return false;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(packet);
         }
     }
 

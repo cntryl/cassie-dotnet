@@ -53,10 +53,14 @@ public sealed partial class CassieConnection
 
         try
         {
+            var traceComment = _traceContext && session.SupportsTraceContext
+                ? operationScope?.GetTraceComment()
+                : null;
+
             for (var index = 0; index < commands.Count; index++)
             {
                 ParameterizedQueryBatch.AppendExecuteRequest(request, commands[index], statementNames[index], false,
-                    ExecuteAllFrame, encodedParameters[index]);
+                    ExecuteAllFrame, encodedParameters[index], traceComment);
             }
 
             PgWriter.AppendFrame(request, FrontendMessage.Sync, []);

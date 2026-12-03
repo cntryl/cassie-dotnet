@@ -1,15 +1,64 @@
+using System.Collections.Concurrent;
 using System.Data;
 using System.Data.Common;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using Cntryl.Cassie.Connection;
+using Cntryl.Cassie.Diagnostics;
 using Xunit;
 
 namespace Cntryl.Cassie.Tests.Data;
 
 public sealed class TransactionContractTests
 {
+    [Theory]
+    [InlineData(IsolationLevel.RepeatableRead)]
+    [InlineData(IsolationLevel.Snapshot)]
+    public async Task ShouldStartRepeatableReadGivenSnapshotIsolationWhenTransactionBegins(IsolationLevel isolation)
+    {
+        // Arrange
+        var cancellationToken = TestContext.Current.CancellationToken;
+        using Activity parent = new("fixture");
+        _ = parent.SetIdFormat(ActivityIdFormat.W3C).Start();
+        ConcurrentQueue<Activity> activities = new();
+        using ActivityListener listenerSource = new()
+        {
+            ShouldListenTo = static source => source.Name == CassieDiagnostics.Name,
+            Sample = static (ref _) => ActivitySamplingResult.AllData,
+            ActivityStopped = activity =>
+            {
+                if (activity.ParentSpanId == parent.SpanId)
+                {
+                    activities.Enqueue(activity);
+                }
+            }
+        };
+        ActivitySource.AddActivityListener(listenerSource);
+        using TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var peer = Task.Run(async () => await ServeRepeatableReadAsync(listener, cancellationToken), cancellationToken);
+        await using CassieConnection connection = new()
+        {
+            ConnectionString =
+                $"Host=127.0.0.1;Port={port};Database=ledger;Username=app;SSL Mode=Disable;Timeout=3;Pooling=false"
+        };
+        await connection.OpenAsync(cancellationToken);
+
+        // Act
+        await using var transaction = await connection.BeginTransactionAsync(isolation, cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+
+        // Assert
+        Assert.Equal(isolation, transaction.IsolationLevel);
+        await peer;
+        var transactionSpans = activities.Where(static activity => activity.OperationName.StartsWith("cassie.transaction.", StringComparison.Ordinal)).ToArray();
+        Assert.Equal(["BEGIN", "COMMIT"], transactionSpans.Select(activity => activity.GetTagItem("db.operation.name")));
+        Assert.All(transactionSpans, static activity => Assert.Equal("repeatable_read", activity.GetTagItem("cassie.transaction.isolation_level")));
+    }
+
     [Fact]
     public async Task ShouldExecuteSavepointLifecycleGivenReadCommittedTransactionWhenCompleted()
     {
@@ -44,17 +93,21 @@ public sealed class TransactionContractTests
         await peer;
     }
 
-    [Fact]
-    public void ShouldRejectUnsupportedIsolationGivenIsolationLevelWhenTransactionBegins()
+    [Theory]
+    [InlineData(IsolationLevel.Chaos)]
+    [InlineData(IsolationLevel.Serializable)]
+    public void ShouldRejectUnsupportedIsolationGivenIsolationLevelWhenTransactionBegins(IsolationLevel isolation)
     {
         // Arrange
         using CassieConnection connection = new();
 
         // Act
-        var exception = Assert.Throws<NotSupportedException>(() => connection.BeginTransaction(IsolationLevel.Chaos));
+        var exception = Assert.Throws<NotSupportedException>(() => connection.BeginTransaction(isolation));
 
         // Assert
         Assert.Contains("Isolation", exception.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(nameof(IsolationLevel.RepeatableRead), exception.Message, StringComparison.Ordinal);
+        Assert.Contains(nameof(IsolationLevel.ReadCommitted), exception.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -165,6 +218,25 @@ public sealed class TransactionContractTests
         // Assert
         Assert.False(disposalCompletedBeforeServerResponse);
         await peer;
+    }
+
+    private static async Task ServeRepeatableReadAsync(TcpListener listener, CancellationToken cancellationToken)
+    {
+        using var client = await listener.AcceptTcpClientAsync(cancellationToken);
+        var stream = client.GetStream();
+        var startup = new byte[8];
+        await stream.ReadExactlyAsync(startup, cancellationToken);
+        await ReadStartupPacketAsync(stream, startup);
+        await WriteFrameAsync(stream, (byte)'R', BitConverter.GetBytes(0));
+        await WriteFrameAsync(stream, (byte)'Z', [(byte)'I']);
+        var begin = await ReadFrontendFrameAsync(stream);
+        Assert.Equal("BEGIN ISOLATION LEVEL REPEATABLE READ\0", Encoding.UTF8.GetString(begin.AsSpan(1)));
+        await WriteFrameAsync(stream, (byte)'C', "BEGIN\0"u8.ToArray());
+        await WriteFrameAsync(stream, (byte)'Z', [(byte)'T']);
+        var commit = await ReadFrontendFrameAsync(stream);
+        Assert.Equal("COMMIT\0", Encoding.UTF8.GetString(commit.AsSpan(1)));
+        await WriteFrameAsync(stream, (byte)'C', "COMMIT\0"u8.ToArray());
+        await WriteFrameAsync(stream, (byte)'Z', [(byte)'I']);
     }
 
     private static async Task ServeTransactionAsync(TcpListener listener)
