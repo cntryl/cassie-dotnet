@@ -7,6 +7,21 @@ namespace Cntryl.Cassie.Commands;
 /// <summary>Represents a parameter in a Cassie command.</summary>
 public sealed class CassieParameter : DbParameter
 {
+    /// <summary>Creates an unnamed parameter with no value.</summary>
+    public CassieParameter()
+    {
+    }
+
+    /// <summary>Creates an input parameter with a name and a value.</summary>
+    /// <param name="parameterName">The parameter name, with or without a leading <c>@</c>.</param>
+    /// <param name="value">The value. Null and <see cref="DBNull" /> bind SQL <c>NULL</c>.</param>
+    public CassieParameter(string parameterName, object? value)
+    {
+        ArgumentNullException.ThrowIfNull(parameterName);
+        ParameterName = parameterName;
+        Value = value;
+    }
+
     /// <inheritdoc />
     public override DbType DbType { get; set; } = DbType.Object;
 

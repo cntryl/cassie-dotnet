@@ -56,6 +56,62 @@ public sealed class LiveCommandContractTests : IAsyncLifetime
         Assert.False(await reader.ReadAsync(token));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ShouldReadNullableValueGivenOneCallParametersWhenNumericIsReturned(bool binaryResults)
+    {
+        // Arrange
+        var token = TestContext.Current.CancellationToken;
+        await using var command = _live.CreateCommand();
+        command.BinaryResults = binaryResults;
+        command.CommandText = "SELECT @amount::numeric(18,2), @missing::text";
+        _ = command.Parameters.AddWithValue("amount", 12.34m);
+        _ = command.Parameters.Add(new CassieParameter("missing", null));
+
+        // Act
+        await using var reader = await command.ExecuteReaderAsync(token);
+        Assert.True(await reader.ReadAsync(token));
+        var amount = await reader.GetFieldValueAsync<decimal?>(0, token);
+        var missing = await reader.IsDBNullAsync(1, token);
+
+        // Assert
+        Assert.Equal(12.34m, amount);
+        Assert.True(missing);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ShouldFilterByListAndConvertValuesGivenProviderNeutralCommandWhenQueryIsExecuted(bool binaryResults)
+    {
+        // Arrange
+        var token = TestContext.Current.CancellationToken;
+        var first = Guid.NewGuid();
+        await using var cassieCommand = _live.CreateCommand();
+        cassieCommand.BinaryResults = binaryResults;
+        DbCommand command = cassieCommand;
+        command.CommandText = "SELECT @day::int, NULL::int, @first::uuid = ANY(@ids), @first::uuid = ANY(@none)";
+        command.Parameters.AddWithValue("day", DayOfWeek.Friday).DbType = DbType.Int32;
+        _ = command.Parameters.AddWithValue("first", first);
+        _ = command.Parameters.AddWithValue("ids", new List<Guid> { Guid.NewGuid(), first });
+        _ = command.Parameters.AddWithValue("none", new List<Guid>());
+
+        // Act
+        await using var reader = await command.ExecuteReaderAsync(token);
+        Assert.True(await reader.ReadAsync(token));
+        var day = await reader.GetFieldValueAsync<long>(0, token);
+        var missing = await reader.GetFieldValueAsync<int?>(1, token);
+        var listed = await reader.GetFieldValueAsync<bool>(2, token);
+        var unlisted = await reader.GetFieldValueAsync<bool>(3, token);
+
+        // Assert
+        Assert.Equal(5, day);
+        Assert.Null(missing);
+        Assert.True(listed);
+        Assert.False(unlisted);
+    }
+
     [Fact]
     public async Task ShouldRebindValueGivenServerPreparedCommandWhenParameterChanges()
     {

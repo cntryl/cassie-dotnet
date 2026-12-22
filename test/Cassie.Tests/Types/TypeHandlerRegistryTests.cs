@@ -101,12 +101,14 @@ public sealed class TypeHandlerRegistryTests
         var timeSpanFound = CassieTypeHandlers.FindFieldReader<TimeSpan>() is not null;
         var ulongFound = CassieTypeHandlers.FindFieldReader<ulong>() is not null;
         var temporalFound = CassieTypeHandlers.FindFieldReader<CassieTemporalValue>() is not null;
-        var intFound = CassieTypeHandlers.FindFieldReader<int>() is not null;
+        var dateFound = CassieTypeHandlers.FindFieldReader<DateOnly>() is not null;
         var nullableFound = CassieTypeHandlers.FindFieldReader<decimal?>() is not null;
+        var stringFound = CassieTypeHandlers.FindFieldReader<string>() is not null;
 
         // Assert
         Assert.True(decimalFound && dateTimeFound && timeSpanFound && ulongFound && temporalFound);
-        Assert.False(intFound);
-        Assert.False(nullableFound);
+        Assert.True(nullableFound);
+        Assert.False(dateFound);
+        Assert.False(stringFound);
     }
 }

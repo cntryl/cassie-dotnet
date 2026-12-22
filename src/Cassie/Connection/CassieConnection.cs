@@ -35,6 +35,13 @@ public sealed partial class CassieConnection(TimeProvider timeProvider) : DbConn
     {
     }
 
+    /// <summary>Creates a closed connection for a connection string using the system clock.</summary>
+    /// <param name="connectionString">The connection string to open with.</param>
+    public CassieConnection(string? connectionString) : this(TimeProvider.System)
+    {
+        ConnectionString = connectionString;
+    }
+
     internal Func<CancellationToken, ValueTask<string>>? PasswordProvider { get; init; }
 
     internal TimeProvider Clock { get; } = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
@@ -691,6 +698,6 @@ public sealed partial class CassieConnection(TimeProvider timeProvider) : DbConn
     /// <inheritdoc />
     protected override DbCommand CreateDbCommand()
     {
-        return new CassieCommand { Connection = this, CommandTimeout = DefaultCommandTimeout() };
+        return new CassieCommand(null, this);
     }
 }

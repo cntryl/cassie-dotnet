@@ -67,6 +67,19 @@ Use `CassieCommand` with SQL and bound input parameters. With
 positional inputs in `CALL`. Cassie's limited `CALL` workflow provides command
 metadata. Output parameters and procedure body result rows are unsupported.
 
+Bind a named value in one call. Null and `DBNull` bind SQL `NULL`. A list binds
+as an array, so use `= ANY` instead of building an `IN` list.
+
+```csharp
+await using CassieCommand command = new("SELECT * FROM items WHERE owner = @owner AND id = ANY(@ids)", connection);
+command.Parameters.AddWithValue("owner", owner);
+command.Parameters.AddWithValue("ids", ids);
+```
+
+`AddWithValue` also works through `DbCommand` when you import
+`Cntryl.Cassie.Commands`. An enum binds as its name unless the parameter's
+`DbType` or `PostgresTypeOid` is an integer type.
+
 `Prepare` and `PrepareAsync` register a reusable server statement. Changing
 the SQL, parameter types, or physical session causes re-preparation.
 `DbProviderFactories.GetFactory(connection)` returns
@@ -117,6 +130,11 @@ command, reader, transaction, and COPY methods accept cancellation tokens.
 - A typed getter can convert a text value. For example, `GetInt32` parses a
   text integer and reports a malformed or overflowing value as
   `FormatException` or `OverflowException`.
+- `GetFieldValue<T>` returns null for a `NULL` field when `T` is a nullable value
+  type such as `decimal?`. Any other type throws `InvalidCastException`,
+  including `string`, so check `IsDBNull` first.
+- `GetFieldValue<T>` converts numbers and `Guid` as the matching typed getter
+  does.
 - `GetSchemaTable` returns null when there is no result set and throws
   `InvalidOperationException` after close.
 - `CassieParameter.DbType` defaults to `DbType.Object` to infer the type from the
@@ -186,7 +204,7 @@ connection for a connectionless batch.
 ```csharp
 await using CassieBatch batch = new(connection, transaction);
 batch.BatchCommands.Add("INSERT INTO ledger (name) VALUES (@name)")
-    .Parameters.Add(new CassieParameter { ParameterName = "name", Value = "alpha" });
+    .Parameters.AddWithValue("name", "alpha");
 batch.BatchCommands.Add("SELECT count(*) FROM ledger");
 await using DbDataReader reader = await batch.ExecuteReaderAsync();
 do { while (await reader.ReadAsync()) { /* consume rows */ } }

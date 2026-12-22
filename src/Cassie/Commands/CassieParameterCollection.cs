@@ -30,6 +30,17 @@ public sealed class CassieParameterCollection : DbParameterCollection
         return _items.Count - 1;
     }
 
+    /// <summary>Adds an input parameter with a name and a value.</summary>
+    /// <param name="parameterName">The parameter name, with or without a leading <c>@</c>.</param>
+    /// <param name="value">The value. Null and <see cref="DBNull" /> bind SQL <c>NULL</c>.</param>
+    /// <returns>The added parameter.</returns>
+    public CassieParameter AddWithValue(string parameterName, object? value)
+    {
+        CassieParameter parameter = new(parameterName, value);
+        _items.Add(parameter);
+        return parameter;
+    }
+
     /// <inheritdoc />
     public override void AddRange(Array values)
     {
