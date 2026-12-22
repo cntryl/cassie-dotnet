@@ -87,10 +87,10 @@ public sealed class CassieConnectionStringBuilder : DbConnectionStringBuilder
         ? SessionMessages.ProtocolVersion32
         : SessionMessages.ProtocolVersion3;
 
-    /// <summary>Gets or sets whether query spans propagate W3C trace context to Cassie. Defaults to false.</summary>
+    /// <summary>Gets or sets whether statements propagate W3C trace context to Cassie. Defaults to true.</summary>
     public bool TraceContext
     {
-        get => GetBoolean("Trace Context", false);
+        get => GetBoolean("Trace Context", true);
         set => this["Trace Context"] = value;
     }
 

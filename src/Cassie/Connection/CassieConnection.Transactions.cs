@@ -1,7 +1,6 @@
 using System.Data;
 using System.Data.Common;
 using System.Net.Sockets;
-using System.Text;
 using Cntryl.Cassie.Data;
 using Cntryl.Cassie.Diagnostics;
 using Cntryl.Cassie.Protocol;
@@ -35,11 +34,16 @@ public sealed partial class CassieConnection
         }
     }
 
-    internal async Task EndTransactionAsync(CassieTransaction transaction, string sql, CancellationToken cancellationToken)
+    internal async Task EndTransactionAsync(
+        CassieTransaction transaction,
+        string sql,
+        CancellationToken cancellationToken,
+        CassieDiagnostics.OperationScope? traceScope = null
+    )
     {
         var session = RequireSession("The connection is not open.");
         ThrowIfReaderActive();
-        var query = Encoding.UTF8.GetBytes(sql + "\0");
+        var query = EncodeSimpleQuery(sql, traceScope);
         CommandBudget budget = new(0, Clock);
         long serial = 0;
         var reply = new TransactionCompletionReply(sql);
@@ -230,7 +234,7 @@ public sealed partial class CassieConnection
         try
         {
             await CassieDiagnostics.ObserveTransactionAsync("BEGIN", effective,
-                () => ExecuteControlQueryAsync($"BEGIN ISOLATION LEVEL {level}", cancellationToken), this)
+                scope => ExecuteControlQueryAsync($"BEGIN ISOLATION LEVEL {level}", cancellationToken, scope), this)
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)

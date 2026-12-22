@@ -135,7 +135,7 @@ public sealed class CassieTransaction : DbTransaction
     {
         EnsureActive();
         return CassieDiagnostics.ObserveTransactionAsync(sql, IsolationLevel,
-            () => _connection.EndTransactionAsync(this, sql, cancellationToken), _connection);
+            scope => _connection.EndTransactionAsync(this, sql, cancellationToken, scope), _connection);
     }
 
     private void ExecuteSavepoint(string operation, string name)

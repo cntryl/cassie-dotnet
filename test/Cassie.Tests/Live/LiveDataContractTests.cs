@@ -13,6 +13,8 @@ using Xunit;
 
 namespace Cntryl.Cassie.Tests.Live;
 
+// These tests register a trace listener, which is process-wide, so the live collection does not overlap any other.
+[CollectionDefinition(LiveEndpoint.CollectionName, DisableParallelization = true)]
 [Collection(LiveEndpoint.CollectionName)]
 public sealed class LiveDataContractTests : IAsyncLifetime
 {

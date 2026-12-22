@@ -1,6 +1,8 @@
 using System.Data;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
+using System.Reflection;
+using Cntryl.Cassie.Commands;
 using Cntryl.Cassie.Connection;
 using Microsoft.Extensions.Logging;
 
@@ -13,11 +15,13 @@ public static class CassieDiagnostics
     /// <summary>The name of the provider activity source.</summary>
     public const string Name = "Cntryl.Cassie";
 
+    private static readonly string? Version = ReadVersion();
+
     /// <summary>Activities emitted for provider operations.</summary>
-    public static ActivitySource ActivitySource { get; } = new(Name);
+    public static ActivitySource ActivitySource { get; } = new(Name, Version);
 
     /// <summary>Metrics emitted for provider operations.</summary>
-    public static Meter Meter { get; } = new(Name);
+    public static Meter Meter { get; } = new(Name, Version);
 
     private static readonly Counter<long> Operations = Meter.CreateCounter<long>("cassie.client.operations");
 
@@ -32,11 +36,57 @@ public static class CassieDiagnostics
         return new OperationScope(operation);
     }
 
+    /// <summary>Starts the span for opening one physical connection.</summary>
+    internal static Activity? StartConnect(CassieConnectionStringBuilder settings)
+    {
+        var activity = ActivitySource.StartActivity("cassie.connection.open", ActivityKind.Client);
+
+        if (activity is { IsAllDataRequested: true })
+        {
+            _ = activity.SetTag("db.system", "cassie");
+            _ = activity.SetTag("db.system.name", "cassie");
+            _ = activity.SetTag("db.operation", "connection.open");
+            _ = activity.SetTag("db.namespace", settings.Database);
+            _ = activity.SetTag("server.address", settings.Host);
+            _ = activity.SetTag("server.port", settings.Port);
+        }
+
+        return activity;
+    }
+
+    internal static void FailConnect(Activity? activity, Exception exception, bool timedOut)
+    {
+        var sqlState = ReadSqlState(exception);
+        SetError(activity, timedOut ? nameof(TimeoutException) : sqlState ?? exception.GetType().Name, sqlState);
+    }
+
+    private static void SetError(Activity? activity, string errorType, string? sqlState)
+    {
+        _ = activity?.SetStatus(ActivityStatusCode.Error, errorType);
+        _ = activity?.SetTag("error.type", errorType);
+        _ = activity?.SetTag("db.response.status_code", sqlState);
+    }
+
+    private static string? ReadSqlState(Exception exception)
+    {
+        return exception is CassieException { SqlState: { Length: 5 } state } &&
+               state.All(static character => character is (>= '0' and <= '9') or (>= 'A' and <= 'Z'))
+            ? state
+            : null;
+    }
+
+    /// <summary>The package version, without the source revision the build may append.</summary>
+    private static string? ReadVersion()
+    {
+        return typeof(CassieDiagnostics).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()
+            ?.InformationalVersion.Split('+')[0];
+    }
+
     internal static async Task<int> ObserveCopyAsync(
         string operation,
         CassieConnection connection,
         string sql,
-        Func<Task<int>> action
+        Func<OperationScope, Task<int>> action
     )
     {
         using var scope = StartOperation(operation);
@@ -44,7 +94,14 @@ public static class CassieDiagnostics
         try
         {
             scope.SetCommandDetails(connection, sql);
-            return await action().ConfigureAwait(false);
+            var rows = await action(scope).ConfigureAwait(false);
+
+            if (operation == "copy.from")
+            {
+                scope.RecordAffectedRows(rows);
+            }
+
+            return rows;
         }
         catch (Exception exception)
         {
@@ -53,39 +110,37 @@ public static class CassieDiagnostics
         }
     }
 
-    internal static Task ObserveTransactionAsync(
+    internal static async Task ObserveTransactionAsync(
         string command,
         IsolationLevel isolation,
-        Func<Task> action,
+        Func<OperationScope, Task> action,
         CassieConnection connection
     )
     {
-        var span = command switch
+        using var scope = StartOperation(command switch
         {
             "BEGIN" => "transaction.begin",
             "COMMIT" => "transaction.commit",
             _ => "transaction.rollback"
-        };
-        return ObserveAsync(span, action, connection.Logger, connection, command, isolation);
+        });
+        scope.SetCommandDetails(connection, command);
+        scope.SetTransactionDetails(command, isolation);
+
+        try
+        {
+            await action(scope).ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            scope.Fail(exception, connection.Logger);
+            throw;
+        }
     }
 
-    internal static async Task ObserveAsync(
-        string operation,
-        Func<Task> action,
-        ILogger? logger = null,
-        CassieConnection? connection = null,
-        string? transactionCommand = null,
-        IsolationLevel isolation = IsolationLevel.Unspecified
-    )
+    /// <summary>Counts, times and logs connection work that is not a database operation and gets no span.</summary>
+    internal static async Task MeasureAsync(string operation, Func<Task> action, ILogger? logger)
     {
-        using var scope = StartOperation(operation);
-
-        if (transactionCommand is not null && connection is not null)
-        {
-            scope.SetCommandDetails(connection, transactionCommand);
-            scope.SetTransactionDetails(transactionCommand, isolation);
-        }
-
+        using OperationScope scope = new(operation, isDatabaseOperation: false);
 
         try
         {
@@ -102,6 +157,7 @@ public static class CassieDiagnostics
     {
         private readonly Activity? _activity;
         private readonly Lock _gate = new();
+        private readonly bool _isDatabaseOperation;
         private readonly string _operation;
         private readonly long _startedAt = Stopwatch.GetTimestamp();
         private string _operationName;
@@ -109,15 +165,23 @@ public static class CassieDiagnostics
         private string? _address;
         private string? _errorType;
         private string? _sqlState;
-        private long _returnedRows;
+        private long? _affectedRows;
+        private long? _returnedRows;
         private bool _disposed;
         private bool _failed;
         private bool _failureLogged;
 
-        internal OperationScope(string operation)
+        internal OperationScope(string operation, bool isDatabaseOperation = true)
         {
             _operation = operation;
             _operationName = operation.ToUpperInvariant();
+            _isDatabaseOperation = isDatabaseOperation;
+
+            if (!isDatabaseOperation)
+            {
+                return;
+            }
+
             _activity = ActivitySource.StartActivity($"cassie.{operation}", ActivityKind.Client);
             _ = _activity?.SetTag("db.system", "cassie");
             _ = _activity?.SetTag("db.system.name", "cassie");
@@ -129,9 +193,21 @@ public static class CassieDiagnostics
 
         internal bool ObserveRows => _activity?.IsAllDataRequested == true && _operation == "query";
 
+        /// <summary>Notes that the statement returns rows, even if none follow.</summary>
+        internal void RecordResultSet()
+        {
+            _returnedRows ??= 0;
+        }
+
         internal void RecordReturnedRow()
         {
-            _returnedRows++;
+            _returnedRows = (_returnedRows ?? 0) + 1;
+        }
+
+        /// <summary>Adds the rows one statement reports as changed. A write that matched nothing adds zero.</summary>
+        internal void RecordAffectedRows(int count)
+        {
+            _affectedRows = (_affectedRows ?? 0) + count;
         }
 
         internal string? GetTraceComment()
@@ -144,6 +220,8 @@ public static class CassieDiagnostics
 
         internal void SetCommandDetails(CassieConnection connection, string sql, bool hasParameters = false)
         {
+            ReportPoolWait(connection);
+
             if (!ShouldDescribeQuery)
             {
                 return;
@@ -152,6 +230,68 @@ public static class CassieDiagnostics
             CassieConnectionStringBuilder settings = [with(connection.ConnectionString)];
             var database = string.IsNullOrEmpty(settings.Database) ? settings.Username : settings.Database;
             SetQueryDetails(sql, settings.Host, settings.Port, database, hasParameters && settings.IncludeQueryText);
+        }
+
+        /// <summary>Names a batch by its distinct operations. A batch of one is described as that statement.</summary>
+        internal void SetBatchCommands(IReadOnlyList<CassiePreparedCommand> commands)
+        {
+            if (!ShouldDescribeQuery || commands.Count == 0)
+            {
+                return;
+            }
+
+            if (commands.Count == 1)
+            {
+                SetQueryDetails(commands[0].Sql, null, null);
+                return;
+            }
+
+            // Ordering the names keeps two batches with the same operations under one span name.
+            string[] operations =
+            [
+                .. commands.Select(static command => SqlQuerySummary.Read(command.Sql).Operation)
+                    .Distinct(StringComparer.Ordinal)
+                    .Order(StringComparer.Ordinal)
+            ];
+            _operationName = operations.Length == 1 ? "BATCH " + operations[0] : "BATCH";
+
+            if (_activity is { IsAllDataRequested: true })
+            {
+                var summary = "BATCH " + string.Join(' ', operations);
+                _activity.DisplayName = summary;
+                _ = _activity.SetTag("db.operation.name", _operationName);
+                _ = _activity.SetTag("db.operation.batch.size", commands.Count);
+                _ = _activity.SetTag("db.query.summary", summary);
+            }
+        }
+
+        internal void SetConnectionDetails(CassieConnection connection)
+        {
+            ReportPoolWait(connection);
+
+            if (!ShouldDescribeQuery)
+            {
+                return;
+            }
+
+            CassieConnectionStringBuilder settings = [with(connection.ConnectionString)];
+            _address = settings.Host;
+
+            if (_activity is { IsAllDataRequested: true })
+            {
+                _ = _activity.SetTag("db.namespace",
+                    string.IsNullOrEmpty(settings.Database) ? settings.Username : settings.Database);
+                _ = _activity.SetTag("server.address", settings.Host);
+                _ = _activity.SetTag("server.port", settings.Port);
+            }
+        }
+
+        private void ReportPoolWait(CassieConnection connection)
+        {
+            if (connection.TakePoolWait() is { } wait)
+            {
+                _ = _activity?.SetTag("db.client.connection.wait_time", wait.TotalSeconds);
+            }
         }
 
         internal void SetQueryDetails(
@@ -222,7 +362,7 @@ public static class CassieDiagnostics
             }
 
 
-            if (SemanticDuration.Enabled)
+            if (_isDatabaseOperation && SemanticDuration.Enabled)
             {
                 TagList tags = new()
                 {
@@ -237,9 +377,11 @@ public static class CassieDiagnostics
             }
 
 
-            if (ObserveRows && outcome == "success")
+            if (outcome == "success" && _activity is { IsAllDataRequested: true })
             {
-                _ = _activity?.SetTag("db.response.returned_rows", _returnedRows);
+                // Setting a null value adds nothing, so each count appears only when the server reported one.
+                _ = _activity.SetTag("db.response.returned_rows", _returnedRows);
+                _ = _activity.SetTag("cassie.response.affected_rows", _affectedRows);
             }
 
             _activity?.Dispose();
@@ -264,15 +406,9 @@ public static class CassieDiagnostics
                 }
 
                 _failed = true;
-                var sqlState = exception is CassieException { SqlState: { Length: 5 } state } &&
-                               state.All(static character => character is (>= '0' and <= '9') or (>= 'A' and <= 'Z'))
-                    ? state
-                    : null;
-                _sqlState ??= sqlState;
+                _sqlState ??= ReadSqlState(exception);
                 _errorType = _sqlState ?? exception.GetType().Name;
-                _ = _activity?.SetStatus(ActivityStatusCode.Error, _errorType);
-                _ = _activity?.SetTag("error.type", _errorType);
-                _ = _activity?.SetTag("db.response.status_code", _sqlState);
+                SetError(_activity, _errorType, _sqlState);
 
                 if (logger is not null && !_failureLogged)
                 {

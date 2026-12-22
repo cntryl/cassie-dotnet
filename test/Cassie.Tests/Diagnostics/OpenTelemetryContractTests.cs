@@ -9,6 +9,7 @@ using Xunit;
 
 namespace Cntryl.Cassie.Tests.Diagnostics;
 
+[Collection(nameof(TraceContractTests))]
 public sealed class OpenTelemetryContractTests
 {
     [Theory]

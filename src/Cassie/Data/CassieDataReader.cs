@@ -1463,9 +1463,14 @@ public sealed partial class CassieDataReader : DbDataReader, IDbColumnSchemaGene
     {
         var result = await frame.ConfigureAwait(false);
 
-        if (result.Tag == (byte)'D')
+        switch (result.Tag)
         {
-            operation.RecordReturnedRow();
+            case (byte)'T':
+                operation.RecordResultSet();
+                break;
+            case (byte)'D':
+                operation.RecordReturnedRow();
+                break;
         }
 
         return result;
@@ -1722,6 +1727,7 @@ public sealed partial class CassieDataReader : DbDataReader, IDbColumnSchemaGene
             // A resumed RETURNING portal reports only the final Execute's count on current servers.
             var count = _portalSuspended ? checked((int)_portalRowsReceived) : tag.RowCount;
             _recordsAffected = _recordsAffected < 0 ? count : checked(_recordsAffected + count);
+            _operationScope?.RecordAffectedRows(count);
         }
 
 

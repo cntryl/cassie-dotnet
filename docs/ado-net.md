@@ -49,7 +49,7 @@ checks keyword names. The builder's typed properties validate values.
 | `Application Name` | `Cassie .NET` | Application name reported at startup. |
 | `Options` | Empty | Startup options such as `-c TimeZone=UTC`. |
 | `Protocol Version` | `3.0` | Explicitly select pgwire `3.0` or `3.2`. A requested `3.2` must be negotiated successfully. |
-| `Trace Context` | `false` | Forward W3C trace context on supported query paths. |
+| `Trace Context` | `true` | Forward W3C trace context with each statement, so server spans join the caller's trace. |
 | `Include Query Text` | `false` | Add sanitized text to sampled spans for eligible parameterized commands. |
 | `Pooling` | `true` | Reuse physical connections. |
 | `Maximum Pool Size` | `100` | Physical connections per pool, 1–1,000. |
@@ -221,8 +221,10 @@ or with `AddSource` and `AddMeter`.
 
 | Signal | Contents |
 | --- | --- |
-| Query spans | Operation, known relation and namespace, server endpoint, rows received, and SQLSTATE on failure. |
+| Query spans | Operation, known relation and namespace, server endpoint, and SQLSTATE on failure. `db.response.returned_rows` appears when a statement returns rows, and `cassie.response.affected_rows` when it reports a change count. A write that matched nothing reports zero. |
+| Batch spans | `db.operation.batch.size`, the distinct operations in `db.query.summary`, and the total affected rows. A batch of one is described as that statement and has no size. |
 | Transaction spans | Begin, commit, and rollback with the effective isolation level. |
+| Connection spans | `cassie.connection.open`, only when a physical connection is opened: password lookup, connect, TLS, and authentication. Pooled opens and closes have no span. |
 | Metrics | `db.client.operation.duration` in seconds, `db.client.connection.count` by state, `db.client.connection.max`, and `db.client.connection.wait_time` in seconds. The legacy `cassie.client.operations` and `cassie.client.operation.duration` in milliseconds also remain available. |
 | Logs | Set `LoggerFactory` on the connection or data source for connection lifecycle and operation failures. |
 
@@ -233,9 +235,18 @@ SQL text is off by default. `Include Query Text=true` adds sanitized
 replaces values and literals with placeholders, removes comments, masks
 quoted identifiers, and omits text it cannot safely sanitize.
 
-`Trace Context=true` forwards W3C parent context. Standalone Simple Query uses
-a leading comment. Extended commands and batches forward context when the
-server advertises its prepared-query carrier at startup.
+An open that waited because the pool was full reports the seconds as
+`db.client.connection.wait_time` on the first command that uses the connection.
+
+Statements forward the current W3C parent context, including `BEGIN`, `COMMIT`,
+`ROLLBACK`, and `COPY`. Simple queries carry it in a leading comment. Extended
+commands and batches carry it only when the server advertises its prepared-query
+carrier at startup. Nothing is sent when no activity is current. Set
+`Trace Context=false` to turn it off.
+
+`db.system` and `db.operation` duplicate `db.system.name` and
+`db.operation.name`. They are deprecated and will be removed in a later minor
+release, so move queries and dashboards to the newer names.
 
 ## Values and COPY
 

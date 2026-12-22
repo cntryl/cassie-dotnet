@@ -21,15 +21,19 @@ internal sealed class CassieConnectionPool(
 
     internal Task<(PgSession? Session, bool ReservedSlot)> RentAsync(
         bool synchronous,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        CassieConnection? renter = null
     )
     {
         var name = CassiePoolDiagnostics.Register(this);
-        return synchronous ? Task.FromResult(Rent(name, cancellationToken)) : RentCoreAsync(name, cancellationToken);
+        return synchronous
+            ? Task.FromResult(Rent(name, renter, cancellationToken))
+            : RentCoreAsync(name, renter, cancellationToken);
     }
 
     private async Task<(PgSession? Session, bool ReservedSlot)> RentCoreAsync(
         string name,
+        CassieConnection? renter,
         CancellationToken cancellationToken
     )
     {
@@ -43,7 +47,7 @@ internal sealed class CassieConnectionPool(
             switch (outcome)
             {
                 case RentOutcome.Rented:
-                    RecordSuccessfulWait(name, waitStarted);
+                    RecordSuccessfulWait(name, waitStarted, renter);
                     return (session, session is null);
                 case RentOutcome.Stale:
                     await session!.DisposeAsync().ConfigureAwait(false);
@@ -65,7 +69,11 @@ internal sealed class CassieConnectionPool(
     }
 
     /// <summary>The blocking form, used by synchronous opens: it waits on the calling thread.</summary>
-    private (PgSession? Session, bool ReservedSlot) Rent(string name, CancellationToken cancellationToken)
+    private (PgSession? Session, bool ReservedSlot) Rent(
+        string name,
+        CassieConnection? renter,
+        CancellationToken cancellationToken
+    )
     {
         long? waitStarted = null;
 
@@ -77,7 +85,7 @@ internal sealed class CassieConnectionPool(
             switch (outcome)
             {
                 case RentOutcome.Rented:
-                    RecordSuccessfulWait(name, waitStarted);
+                    RecordSuccessfulWait(name, waitStarted, renter);
                     return (session, session is null);
                 case RentOutcome.Stale:
                     session!.Dispose();
@@ -98,11 +106,13 @@ internal sealed class CassieConnectionPool(
         }
     }
 
-    private void RecordSuccessfulWait(string name, long? waitStarted)
+    private void RecordSuccessfulWait(string name, long? waitStarted, CassieConnection? renter)
     {
         if (waitStarted is { } started)
         {
-            CassiePoolDiagnostics.RecordWait(name, clock.GetElapsedTime(started));
+            var waited = clock.GetElapsedTime(started);
+            renter?.NotePoolWait(waited);
+            CassiePoolDiagnostics.RecordWait(name, waited);
         }
     }
 
