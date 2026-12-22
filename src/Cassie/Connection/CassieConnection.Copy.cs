@@ -1,7 +1,7 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Net.Sockets;
-using System.Text;
+using Cntryl.Cassie.Diagnostics;
 using Cntryl.Cassie.Protocol;
 
 namespace Cntryl.Cassie.Connection;
@@ -15,7 +15,8 @@ public sealed partial class CassieConnection
         string sql,
         Stream destination,
         int commandTimeout,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        CassieDiagnostics.OperationScope? traceScope = null
     )
     {
         ValidateSqlText(sql);
@@ -28,7 +29,7 @@ public sealed partial class CassieConnection
         try
         {
             writingFrame = true;
-            await session.WriteFrameAsync(FrontendMessage.Query, Encoding.UTF8.GetBytes(sql + "\0"), deadline.Token)
+            await session.WriteFrameAsync(FrontendMessage.Query, EncodeSimpleQuery(sql, traceScope), deadline.Token)
                 .ConfigureAwait(false);
             writingFrame = false;
             await AwaitCopyStartAsync(session, BackendMessage.CopyOutResponse, "output", "COPY TO STDOUT",
@@ -61,10 +62,11 @@ public sealed partial class CassieConnection
         string sql,
         Stream source,
         int commandTimeout,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        CassieDiagnostics.OperationScope? traceScope = null
     )
     {
-        return ExecuteCopyFromOnLeaseAsync(sql, source, commandTimeout, null, cancellationToken);
+        return ExecuteCopyFromOnLeaseAsync(sql, source, commandTimeout, null, traceScope, cancellationToken);
     }
 
     private async Task<int> ExecuteCopyFromOnLeaseAsync(
@@ -72,6 +74,7 @@ public sealed partial class CassieConnection
         Stream source,
         int commandTimeout,
         Guid? expectedLease,
+        CassieDiagnostics.OperationScope? traceScope,
         CancellationToken cancellationToken
     )
     {
@@ -85,7 +88,7 @@ public sealed partial class CassieConnection
         try
         {
             writingFrame = true;
-            await session.WriteFrameAsync(FrontendMessage.Query, Encoding.UTF8.GetBytes(sql + "\0"), deadline.Token)
+            await session.WriteFrameAsync(FrontendMessage.Query, EncodeSimpleQuery(sql, traceScope), deadline.Token)
                 .ConfigureAwait(false);
             writingFrame = false;
             await AwaitCopyStartAsync(session, BackendMessage.CopyInResponse, "input", "COPY FROM STDIN",

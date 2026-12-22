@@ -414,6 +414,7 @@ public sealed class CassieBatch : DbBatch
 
             // Local validation comes first, so a bad parameter never opens a connection or touches a transaction.
             var prepared = PrepareAll(commands);
+            operationScope.SetBatchCommands(prepared);
 
             foreach (var command in prepared)
             {
@@ -424,6 +425,7 @@ public sealed class CassieBatch : DbBatch
             EncodedParameters[] encoded =
                 [.. prepared.Select(static command => ParameterizedQueryBatch.EncodeParameters(command))];
             (connection, owned) = await AcquireConnectionAsync(preOpened, cancellationToken).ConfigureAwait(false);
+            operationScope.SetConnectionDetails(connection);
             var budget = connection.StartCommandBudget(Timeout, cancellationToken);
 
             for (var index = 0; index < prepared.Length; index++)

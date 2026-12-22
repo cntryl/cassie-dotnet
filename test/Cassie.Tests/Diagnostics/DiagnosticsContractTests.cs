@@ -13,15 +13,19 @@ using Xunit;
 
 namespace Cntryl.Cassie.Tests.Diagnostics;
 
+[Collection(nameof(TraceContractTests))]
 public sealed class DiagnosticsContractTests
 {
     [Theory]
+    [InlineData(null, true, true)]
+    [InlineData(null, false, true)]
+    [InlineData(null, true, false)]
+    [InlineData(null, false, false)]
     [InlineData(true, true, true)]
-    [InlineData(true, false, true)]
     [InlineData(false, true, true)]
-    [InlineData(true, true, false)]
+    [InlineData(false, true, false)]
     public async Task ShouldSendParentOnlyForEnabledSupportedCommandsGivenTraceContextWhenExecuted(
-        bool enabled,
+        bool? enabled,
         bool capability,
         bool extended
     )
@@ -55,7 +59,7 @@ public sealed class DiagnosticsContractTests
         await using CassieConnection connection = new()
         {
             ConnectionString =
-                $"Host=127.0.0.1;Port={port};Database=ledger;Username=app;SSL Mode=Disable;Pooling=false;Trace Context={enabled}"
+                $"Host=127.0.0.1;Port={port};Database=ledger;Username=app;SSL Mode=Disable;Pooling=false{(enabled is null ? string.Empty : $";Trace Context={enabled}")}"
         };
         await connection.OpenAsync(cancellationToken);
         using var command = connection.CreateCommand();
@@ -77,7 +81,7 @@ public sealed class DiagnosticsContractTests
         var carrier = await peer;
         Assert.Equal(7, scalar);
 
-        if (enabled && (!extended || capability))
+        if (enabled != false && (!extended || capability))
         {
             if (extended)
             {
@@ -305,7 +309,7 @@ public sealed class DiagnosticsContractTests
         await using CassieConnection connection = new()
         {
             ConnectionString =
-                $"Host=127.0.0.1;Port={port};Database=ledger;Username=app;Password=secret-value;SSL Mode=Disable;Timeout=3;Pooling=false"
+                $"Host=127.0.0.1;Port={port};Database=ledger;Username=app;Password=secret-value;SSL Mode=Disable;Timeout=3;Pooling=false;Trace Context=false"
         };
 
         // Act
@@ -336,8 +340,7 @@ public sealed class DiagnosticsContractTests
         [
             "cassie.connection.open",
             "cassie.query",
-            "cassie.copy.from",
-            "cassie.connection.close"
+            "cassie.copy.from"
         ];
 
         foreach (var expectedActivity in expectedActivities)
@@ -355,7 +358,10 @@ public sealed class DiagnosticsContractTests
         Assert.Contains(measurements, measurement => measurement.Name == "cassie.client.operations");
         Assert.Contains(measurements, measurement => measurement.Name == "cassie.client.operation.duration");
 
-        foreach (var expectedOperation in expectedActivities.Select(static name => name["cassie.".Length..]))
+        Assert.DoesNotContain(activities, activity => activity.Name == "cassie.connection.close");
+
+        foreach (var expectedOperation in expectedActivities.Select(static name => name["cassie.".Length..])
+                     .Append("connection.close"))
         {
             Assert.Contains(measurements,
                 measurement =>

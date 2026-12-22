@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Globalization;
 using System.Runtime.CompilerServices;
@@ -33,8 +32,6 @@ internal static class CassiePoolDiagnostics
         try
         {
             WaitTime.Record(duration.TotalSeconds, new KeyValuePair<string, object?>(PoolName, pool));
-            _ = Activity.Current?.AddEvent(new ActivityEvent("db.client.connection.wait",
-                tags: new ActivityTagsCollection { { "db.client.connection.wait_time", duration.TotalSeconds } }));
         }
         catch (Exception exception) when (exception is not (OutOfMemoryException or AccessViolationException))
         {

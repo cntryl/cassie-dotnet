@@ -28,6 +28,7 @@ public sealed partial class CassieConnection(TimeProvider timeProvider) : DbConn
     private ConnectionState _state;
     private bool _synchronous;
     private bool _traceContext;
+    private TimeSpan? _poolWait;
 
     /// <summary>Creates a closed connection using the system clock.</summary>
     public CassieConnection() : this(TimeProvider.System)
@@ -254,7 +255,7 @@ public sealed partial class CassieConnection(TimeProvider timeProvider) : DbConn
     /// <inheritdoc />
     public override Task OpenAsync(CancellationToken cancellationToken)
     {
-        return CassieDiagnostics.ObserveAsync("connection.open", () => OpenCoreAsync(cancellationToken), Logger);
+        return CassieDiagnostics.MeasureAsync("connection.open", () => OpenCoreAsync(cancellationToken), Logger);
     }
 
     private async Task OpenCoreAsync(CancellationToken cancellationToken)
@@ -270,6 +271,7 @@ public sealed partial class CassieConnection(TimeProvider timeProvider) : DbConn
         var settings = ValidateSettings();
         _portalPageFrames = ExtendedQueryMessages.ExecutePageFrames(settings.FetchSize);
         _traceContext = settings.TraceContext;
+        _poolWait = null;
         _ = settings.IncludeQueryText;
         CassieConnectionPool? pool = null;
         string? poolKey = null;
@@ -302,12 +304,7 @@ public sealed partial class CassieConnection(TimeProvider timeProvider) : DbConn
 
             if (session is null)
             {
-                var password = PasswordProvider is { } provider
-                    ? await GetPasswordAsync(provider, deadline.Token).ConfigureAwait(false)
-                    : settings.Password;
-                session = await PgSessionConnector
-                    .ConnectAsync(settings, password, PasswordProvider is not null, _synchronous, Clock, deadline.Token)
-                    .ConfigureAwait(false);
+                session = await ConnectPhysicalAsync(settings, deadline, cancellationToken).ConfigureAwait(false);
                 pool?.CompleteConnectionOpen();
                 connecting = false;
             }
@@ -335,6 +332,47 @@ public sealed partial class CassieConnection(TimeProvider timeProvider) : DbConn
             await AbandonOpenAsync(pool, holdsPoolSlot, connecting).ConfigureAwait(false);
             throw;
         }
+    }
+
+    /// <summary>Connects, negotiates TLS and authenticates. Only this work, not a pooled checkout, gets a span.</summary>
+    private async Task<PgSession> ConnectPhysicalAsync(
+        CassieConnectionStringBuilder settings,
+        OperationTimeout deadline,
+        CancellationToken cancellationToken
+    )
+    {
+        using var activity = CassieDiagnostics.StartConnect(settings);
+
+        try
+        {
+            var password = PasswordProvider is { } provider
+                ? await GetPasswordAsync(provider, deadline.Token).ConfigureAwait(false)
+                : settings.Password;
+            return await PgSessionConnector
+                .ConnectAsync(settings, password, PasswordProvider is not null, _synchronous, Clock, deadline.Token)
+                .ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            var timedOut = exception is OperationCanceledException && deadline.Elapsed &&
+                           !cancellationToken.IsCancellationRequested;
+            CassieDiagnostics.FailConnect(activity, exception, timedOut);
+            throw;
+        }
+    }
+
+    /// <summary>Keeps the time this open spent waiting for a pool slot until a command can report it.</summary>
+    internal void NotePoolWait(TimeSpan duration)
+    {
+        _poolWait = duration;
+    }
+
+    /// <summary>Hands the pool wait to the first command after an open, and to no later one.</summary>
+    internal TimeSpan? TakePoolWait()
+    {
+        var wait = _poolWait;
+        _poolWait = null;
+        return wait;
     }
 
     internal static void ValidatePasswordProviderSettings(CassieConnectionStringBuilder settings)
@@ -419,7 +457,7 @@ public sealed partial class CassieConnection(TimeProvider timeProvider) : DbConn
         {
             try
             {
-                var (session, _) = await pool.RentAsync(synchronous, cancellationToken).ConfigureAwait(false);
+                var (session, _) = await pool.RentAsync(synchronous, cancellationToken, this).ConfigureAwait(false);
                 return (session, poolKey, pool);
             }
             catch (ObjectDisposedException)
@@ -489,7 +527,7 @@ public sealed partial class CassieConnection(TimeProvider timeProvider) : DbConn
     /// <inheritdoc />
     public override Task CloseAsync()
     {
-        return CassieDiagnostics.ObserveAsync("connection.close", CloseCoreAsync, Logger);
+        return CassieDiagnostics.MeasureAsync("connection.close", CloseCoreAsync, Logger);
     }
 
     private async Task CloseCoreAsync()

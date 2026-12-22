@@ -158,7 +158,7 @@ public sealed class CassieCommand : DbCommand
 
         connection.ValidateCommandTransaction(DbTransaction);
         return CassieDiagnostics.ObserveCopyAsync("copy.from", connection, CommandText,
-            () => connection.ExecuteCopyFromAsync(CommandText, source, CommandTimeout, cancellationToken));
+            scope => connection.ExecuteCopyFromAsync(CommandText, source, CommandTimeout, cancellationToken, scope));
     }
 
     /// <summary>Streams output from a Cassie <c>COPY ... TO STDOUT</c> command.</summary>
@@ -192,7 +192,7 @@ public sealed class CassieCommand : DbCommand
 
         connection.ValidateCommandTransaction(DbTransaction);
         return CassieDiagnostics.ObserveCopyAsync("copy.to", connection, CommandText,
-            () => connection.ExecuteCopyToAsync(CommandText, destination, CommandTimeout, cancellationToken));
+            scope => connection.ExecuteCopyToAsync(CommandText, destination, CommandTimeout, cancellationToken, scope));
     }
 
     /// <inheritdoc />

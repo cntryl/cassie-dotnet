@@ -1,14 +1,11 @@
-using System.Collections.Concurrent;
 using System.Data;
 using System.Data.Common;
-using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Text;
 using Cntryl.Cassie.Commands;
 using Cntryl.Cassie.Connection;
 using Cntryl.Cassie.Data;
-using Cntryl.Cassie.Diagnostics;
 using Xunit;
 
 namespace Cntryl.Cassie.Tests.Commands;
@@ -937,37 +934,6 @@ public sealed class BatchContractTests
     }
 
     [Fact]
-    public async Task ShouldEmitSanitizedBatchActivityGivenBatchWhenExecuted()
-    {
-        // Arrange
-        ConcurrentQueue<(string Name, ActivityStatusCode Status, string Tags)> activities = new();
-        using ActivityListener listener = new()
-        {
-            ShouldListenTo = static source => source.Name == CassieDiagnostics.Name,
-            Sample = SampleActivity,
-            ActivityStopped = activity => activities.Enqueue((activity.OperationName, activity.Status,
-                string.Join(';', activity.TagObjects.Select(static tag => tag.Key + "=" + tag.Value))))
-        };
-        ActivitySource.AddActivityListener(listener);
-        BatchPeer peer = new();
-        using ScriptedServer server = new(peer.Serve((_, session) => BatchPeer.ReplyWithRowsAsync(session, "7")));
-        await using CassieConnection connection = new() { ConnectionString = server.ConnectionString("Pooling=false") };
-        await connection.OpenAsync(TestContext.Current.CancellationToken);
-        await using CassieBatch batch = new(connection);
-        var command = batch.BatchCommands.Add("SELECT @secret");
-        _ = command.Parameters.Add(new CassieParameter { ParameterName = "secret", Value = "hunter2" });
-
-        // Act
-        _ = await batch.ExecuteScalarAsync(TestContext.Current.CancellationToken);
-
-        // Assert
-        var (_, status, tags) = Assert.Single(activities, static item => item.Name == "cassie.batch");
-        Assert.NotEqual(ActivityStatusCode.Error, status);
-        Assert.DoesNotContain("SELECT", tags, StringComparison.Ordinal);
-        Assert.DoesNotContain("hunter2", tags, StringComparison.Ordinal);
-    }
-
-    [Fact]
     public void ShouldStayOnCallingThreadGivenSynchronousBatchWhenRowsSpanManyTransportReads()
     {
         // Arrange
@@ -1039,11 +1005,6 @@ public sealed class BatchContractTests
         Assert.Equal(1, affected);
         Assert.Equal(["PDS", "BDES", "CS"], peer.Batches.Select(BatchPeer.Tags));
         Assert.Equal(0, pendingWaits);
-    }
-
-    private static ActivitySamplingResult SampleActivity(ref ActivityCreationOptions<ActivityContext> options)
-    {
-        return ActivitySamplingResult.AllDataAndRecorded;
     }
 
     private sealed class ForeignBatchCommand : DbBatchCommand

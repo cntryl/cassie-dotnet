@@ -7,10 +7,12 @@ using System.Net.Sockets;
 using System.Text;
 using Cntryl.Cassie.Connection;
 using Cntryl.Cassie.Diagnostics;
+using Cntryl.Cassie.Tests.Diagnostics;
 using Xunit;
 
 namespace Cntryl.Cassie.Tests.Data;
 
+[Collection(nameof(TraceContractTests))]
 public sealed class TransactionContractTests
 {
     [Theory]
@@ -43,7 +45,7 @@ public sealed class TransactionContractTests
         await using CassieConnection connection = new()
         {
             ConnectionString =
-                $"Host=127.0.0.1;Port={port};Database=ledger;Username=app;SSL Mode=Disable;Timeout=3;Pooling=false"
+                $"Host=127.0.0.1;Port={port};Database=ledger;Username=app;SSL Mode=Disable;Timeout=3;Pooling=false;Trace Context=false"
         };
         await connection.OpenAsync(cancellationToken);
 

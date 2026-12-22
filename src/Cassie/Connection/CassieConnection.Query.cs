@@ -10,10 +10,15 @@ namespace Cntryl.Cassie.Connection;
 
 public sealed partial class CassieConnection
 {
-    internal Task<CassieDataReader> ExecuteQueryAsync(string sql, CancellationToken cancellationToken)
+    /// <summary>Runs one simple query. The caller keeps ownership of <paramref name="traceScope" />.</summary>
+    internal Task<CassieDataReader> ExecuteQueryAsync(
+        string sql,
+        CancellationToken cancellationToken,
+        CassieDiagnostics.OperationScope? traceScope = null
+    )
     {
         ValidateSqlText(sql);
-        return ExecuteQueryCoreAsync(sql, default, CommandBehavior.Default, null, true, cancellationToken);
+        return ExecuteQueryCoreAsync(sql, default, CommandBehavior.Default, null, true, cancellationToken, traceScope);
     }
 
     internal async Task<CassieDataReader> ExecuteQueryCoreAsync(
@@ -22,13 +27,13 @@ public sealed partial class CassieConnection
         CommandBehavior behavior,
         CassieDiagnostics.OperationScope? operationScope,
         bool refreshDateStyle,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        CassieDiagnostics.OperationScope? traceScope = null
     )
     {
         var session = RequireSession("The connection is not open.");
         ThrowIfReaderActive();
-        var traceComment = _traceContext ? operationScope?.GetTraceComment() : null;
-        var query = Encoding.UTF8.GetBytes(traceComment is null ? sql + "\0" : traceComment + " " + sql + "\0");
+        var query = EncodeSimpleQuery(sql, operationScope ?? traceScope);
 
         if (refreshDateStyle)
         {
@@ -98,9 +103,20 @@ public sealed partial class CassieConnection
         }
     }
 
-    internal async Task ExecuteControlQueryAsync(string sql, CancellationToken cancellationToken)
+    /// <summary>Encodes one simple query, led by the trace comment that joins the server's span to the client's.</summary>
+    private byte[] EncodeSimpleQuery(string sql, CassieDiagnostics.OperationScope? operationScope)
     {
-        var reader = await ExecuteQueryAsync(sql, cancellationToken).ConfigureAwait(false);
+        var traceComment = _traceContext ? operationScope?.GetTraceComment() : null;
+        return Encoding.UTF8.GetBytes(traceComment is null ? sql + "\0" : traceComment + " " + sql + "\0");
+    }
+
+    internal async Task ExecuteControlQueryAsync(
+        string sql,
+        CancellationToken cancellationToken,
+        CassieDiagnostics.OperationScope? traceScope = null
+    )
+    {
+        var reader = await ExecuteQueryAsync(sql, cancellationToken, traceScope).ConfigureAwait(false);
 
         try
         {
