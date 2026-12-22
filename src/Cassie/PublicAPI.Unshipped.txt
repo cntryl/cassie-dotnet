@@ -1,4 +1,10 @@
 #nullable enable
+Cntryl.Cassie.Commands.CassieCommand.CassieCommand(string? commandText, Cntryl.Cassie.Connection.CassieConnection? connection = null, Cntryl.Cassie.Data.CassieTransaction? transaction = null) -> void
+Cntryl.Cassie.Commands.CassieParameterExtensions
+static Cntryl.Cassie.Commands.CassieParameterExtensions.AddWithValue(this System.Data.Common.DbParameterCollection! parameters, string! parameterName, object? value) -> Cntryl.Cassie.Commands.CassieParameter!
+Cntryl.Cassie.Connection.CassieConnection.CassieConnection(string? connectionString) -> void
+Cntryl.Cassie.Commands.CassieParameter.CassieParameter(string! parameterName, object? value) -> void
+Cntryl.Cassie.Commands.CassieParameterCollection.AddWithValue(string! parameterName, object? value) -> Cntryl.Cassie.Commands.CassieParameter!
 Cntryl.Cassie.Connection.CassieConnection.BulkCopyAsync(string! table, System.Data.DataTable! data) -> System.Threading.Tasks.Task<int>!
 Cntryl.Cassie.Connection.CassieConnection.BulkCopyAsync(string! table, System.Data.DataTable! data, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task<int>!
 Cntryl.Cassie.Connection.CassieConnection.BulkCopyAsync<T>(string! table, System.Collections.Generic.IAsyncEnumerable<T>! rows, System.Collections.Generic.IReadOnlyList<(string! ColumnName, System.Func<T, object?>! Value)>! columns) -> System.Threading.Tasks.Task<int>!

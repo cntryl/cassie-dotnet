@@ -1,4 +1,5 @@
 using System.Collections.Frozen;
+using Cntryl.Cassie.Data;
 
 namespace Cntryl.Cassie.Types.Handlers;
 
@@ -11,16 +12,7 @@ internal static class CassieTypeHandlers
     private static readonly FrozenDictionary<int, CassieTypeHandler> ByOid = Build();
 
     // Types whose GetFieldValue<T> conversion differs from a plain cast of the boxed value.
-    private static readonly FrozenDictionary<Type, object> FieldReaders = new Dictionary<Type, object>
-    {
-        [typeof(decimal)] = new DelegateFieldReader<decimal>(static (reader, ordinal) => reader.GetDecimal(ordinal)),
-        [typeof(CassieTemporalValue)] =
-            new DelegateFieldReader<CassieTemporalValue>(static (reader, ordinal) => reader.GetTemporalValue(ordinal)),
-        [typeof(DateTime)] = new DelegateFieldReader<DateTime>(static (reader, ordinal) => reader.GetDateTime(ordinal)),
-        [typeof(TimeSpan)] =
-            new DelegateFieldReader<TimeSpan>(static (reader, ordinal) => reader.GetTimeSpanValue(ordinal)),
-        [typeof(ulong)] = new DelegateFieldReader<ulong>(static (reader, ordinal) => reader.GetUInt64Value(ordinal))
-    }.ToFrozenDictionary();
+    private static readonly FrozenDictionary<Type, object> FieldReaders = BuildFieldReaders();
 
     /// <summary>Returns the handler for a scalar or vector OID, or null when the type has no special conversion.</summary>
     internal static CassieTypeHandler? Find(int oid)
@@ -62,6 +54,32 @@ internal static class CassieTypeHandlers
         Register(handlers, new VoidHandler(), 2278);
         Register(handlers, new ObjectIdentifierHandler(), [.. CassieTypeMap.ObjectIdentifierOids]);
         return handlers.ToFrozenDictionary();
+    }
+
+    private static FrozenDictionary<Type, object> BuildFieldReaders()
+    {
+        Dictionary<Type, object> readers = [];
+        RegisterFieldReader(readers, static (reader, ordinal) => reader.GetDecimal(ordinal));
+        RegisterFieldReader(readers, static (reader, ordinal) => reader.GetTemporalValue(ordinal));
+        RegisterFieldReader(readers, static (reader, ordinal) => reader.GetDateTime(ordinal));
+        RegisterFieldReader(readers, static (reader, ordinal) => reader.GetTimeSpanValue(ordinal));
+        RegisterFieldReader(readers, static (reader, ordinal) => reader.GetUInt64Value(ordinal));
+        RegisterFieldReader(readers, static (reader, ordinal) => reader.GetBooleanValue(ordinal));
+        RegisterFieldReader(readers, static (reader, ordinal) => reader.GetInt16(ordinal));
+        RegisterFieldReader(readers, static (reader, ordinal) => reader.GetInt32(ordinal));
+        RegisterFieldReader(readers, static (reader, ordinal) => reader.GetInt64(ordinal));
+        RegisterFieldReader(readers, static (reader, ordinal) => reader.GetFloat(ordinal));
+        RegisterFieldReader(readers, static (reader, ordinal) => reader.GetDouble(ordinal));
+        RegisterFieldReader(readers, static (reader, ordinal) => reader.GetGuid(ordinal));
+        return readers.ToFrozenDictionary();
+    }
+
+    // Registers the nullable form too: a boxed CassieNumeric, for example, does not cast to decimal?.
+    private static void RegisterFieldReader<T>(Dictionary<Type, object> readers, Func<CassieDataReader, int, T> read)
+        where T : struct
+    {
+        readers.Add(typeof(T), new DelegateFieldReader<T>(read));
+        readers.Add(typeof(T?), new DelegateFieldReader<T?>((reader, ordinal) => read(reader, ordinal)));
     }
 
     private static void Register(

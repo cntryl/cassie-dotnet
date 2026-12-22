@@ -12,6 +12,7 @@ public sealed class ReaderFieldValueTests
 {
     private const int Bool = 16;
     private const int Int4 = 23;
+    private const int Int8 = 20;
     private const int Oid = 26;
     private const int Text = 25;
     private const int Float8 = 701;
@@ -48,7 +49,10 @@ public sealed class ReaderFieldValueTests
     [InlineData("ulong", Numeric, 0, "18446744073709551616", "ex:OverflowException")]
     [InlineData("ulong", Numeric, 0, "-1", "ex:InvalidCastException")]
     [InlineData("ulong", Numeric, 0, "1.5", "ex:InvalidCastException")]
-    [InlineData("ulong", Int4, 0, "5", "ex:InvalidCastException")]
+    [InlineData("ulong", Int4, 0, "5", "ok:5")]
+    [InlineData("ulong", Int8, 1, "7FFFFFFFFFFFFFFF", "ok:9223372036854775807")]
+    [InlineData("ulong", Int8, 0, "-1", "ex:InvalidCastException")]
+    [InlineData("ulong", Text, 0, "5", "ex:InvalidCastException")]
     [InlineData("ulong", Oid, 0, NullField, "ex:InvalidCastException")]
     [InlineData("temporal", Date, 1, "7FFFFFFF", "ok:Date/infinity")]
     [InlineData("temporal", Date, 1, "00000000", "ok:Date/Date(0)")]
@@ -60,24 +64,42 @@ public sealed class ReaderFieldValueTests
     [InlineData("temporal", Date, 0, NullField, "ex:InvalidCastException")]
     [InlineData("int", Int4, 0, "42", "ok:42")]
     [InlineData("int", Int4, 1, "0000002A", "ok:42")]
-    [InlineData("int", Text, 0, "42", "ex:InvalidCastException")]
+    [InlineData("int", Text, 0, "42", "ok:42")]
+    [InlineData("int", Int8, 0, "42", "ok:42")]
+    [InlineData("int", Int8, 0, "4294967296", "ex:OverflowException")]
     [InlineData("int", Int4, 0, NullField, "ex:InvalidCastException")]
-    [InlineData("long", Int4, 0, "42", "ex:InvalidCastException")]
+    [InlineData("long", Int4, 0, "42", "ok:42")]
+    [InlineData("long", Int4, 1, "0000002A", "ok:42")]
+    [InlineData("long", Int8, 0, NullField, "ex:InvalidCastException")]
     [InlineData("string", Text, 0, "hello", "ok:hello")]
     [InlineData("string", Int4, 0, "42", "ex:InvalidCastException")]
     [InlineData("string", Text, 0, NullField, "ex:InvalidCastException")]
     [InlineData("bool", Bool, 0, "t", "ok:True")]
     [InlineData("bool", Bool, 1, "00", "ok:False")]
+    [InlineData("bool", Int4, 0, "1", "ex:InvalidCastException")]
     [InlineData("double", Float8, 1, "3FF8000000000000", "ok:1.5")]
-    [InlineData("double", Int4, 0, "1", "ex:InvalidCastException")]
+    [InlineData("double", Int4, 0, "1", "ok:1")]
     [InlineData("guid", Uuid, 0, "6f9619ff-8b86-d011-b42d-00c04fc964ff", "ok:6f9619ff-8b86-d011-b42d-00c04fc964ff")]
+    [InlineData("guid", Text, 0, "6f9619ff-8b86-d011-b42d-00c04fc964ff", "ok:6f9619ff-8b86-d011-b42d-00c04fc964ff")]
     [InlineData("object", Int4, 0, "42", "ok:42")]
     [InlineData("object", Text, 0, NullField, "ok:DBNull")]
     [InlineData("dbnull", Text, 0, NullField, "ok:DBNull")]
     [InlineData("numeric", Numeric, 0, "1.50", "ok:1.50")]
-    [InlineData("nullable-decimal", Numeric, 0, "1.5", "ex:InvalidCastException")]
+    [InlineData("nullable-decimal", Numeric, 0, "1.5", "ok:1.5")]
+    [InlineData("nullable-decimal", Numeric, 1, "00010000000000040001", "ok:1.0000")]
+    [InlineData("nullable-decimal", Numeric, 0, NullField, "ok:null")]
+    [InlineData("nullable-datetime", TimestampTz, 1, "0000000000000000", "ok:630822816000000000/Utc")]
+    [InlineData("nullable-datetime", Date, 1, "00000000", "ok:630822816000000000/Unspecified")]
+    [InlineData("nullable-datetime", Timestamp, 0, NullField, "ok:null")]
+    [InlineData("nullable-timespan", Time, 0, "13:14:15.5", "ok:13:14:15.5000000")]
+    [InlineData("nullable-timespan", Time, 0, NullField, "ok:null")]
+    [InlineData("nullable-ulong", Oid, 0, "4294967295", "ok:4294967295")]
+    [InlineData("nullable-ulong", Numeric, 0, "18446744073709551615", "ok:18446744073709551615")]
+    [InlineData("nullable-ulong", Oid, 0, NullField, "ok:null")]
+    [InlineData("nullable-temporal", Date, 1, "00000000", "ok:Date/Date(0)")]
+    [InlineData("nullable-temporal", Date, 0, NullField, "ok:null")]
     [InlineData("nullable-int", Int4, 0, "1", "ok:1")]
-    [InlineData("nullable-int", Int4, 0, NullField, "ex:InvalidCastException")]
+    [InlineData("nullable-int", Int4, 0, NullField, "ok:null")]
     public async Task ShouldReturnSameOutcomeGivenWireFieldWhenGenericFieldValueIsRequested(
         string requested,
         int typeOid,
@@ -96,6 +118,74 @@ public sealed class ReaderFieldValueTests
 
         // Assert
         Assert.Equal(expected, actual);
+    }
+
+    [Theory]
+    [InlineData("int", Int4, 1, "0000002A")]
+    [InlineData("int", Int4, 0, "42")]
+    [InlineData("long", Int4, 1, "0000002A")]
+    [InlineData("ulong", Int8, 1, "000000000000002A")]
+    [InlineData("guid", Uuid, 1, "6F9619FF8B86D011B42D00C04FC964FF")]
+    [InlineData("bool", Bool, 1, "01")]
+    [InlineData("nullable-int", Int4, 1, "0000002A")]
+    [InlineData("nullable-int", Int4, 0, NullField)]
+    [InlineData("nullable-decimal", Numeric, 0, "12.34")]
+    [InlineData("nullable-datetime", TimestampTz, 1, "0000000000000000")]
+    public async Task ShouldNotAllocateGivenValueTypeWhenFieldValueIsRead(
+        string requested,
+        int typeOid,
+        short format,
+        string payload
+    )
+    {
+        // Arrange
+        var field = payload == NullField ? null :
+            format == 0 ? Encoding.UTF8.GetBytes(payload) : Convert.FromHexString(payload);
+        // A decoded value is cached per field, so warm up on one field and measure another.
+        await using var reader = await OpenAsync([(typeOid, format), (typeOid, format)], [field, field]);
+        _ = IsDefault(reader, requested, 0);
+
+        // Act
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var isDefault = IsDefault(reader, requested, 1);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        // Assert
+        Assert.Equal(0, allocated);
+        Assert.Equal(payload == NullField, isDefault);
+    }
+
+    [Theory]
+    [InlineData(CommandBehavior.Default)]
+    [InlineData(CommandBehavior.SequentialAccess)]
+    public async Task ShouldReturnNullGivenNullFieldWhenNullableTypeIsReadAsynchronously(CommandBehavior behavior)
+    {
+        // Arrange
+        await using var reader = await OpenAsync([(Int4, 0), (Int4, 0)], [null, "7"u8.ToArray()], behavior);
+        var token = TestContext.Current.CancellationToken;
+
+        // Act
+        var missing = await reader.GetFieldValueAsync<int?>(0, token);
+        var present = await reader.GetFieldValueAsync<int?>(1, token);
+
+        // Assert
+        Assert.Null(missing);
+        Assert.Equal(7, present);
+    }
+
+    [Theory]
+    [InlineData(CommandBehavior.Default)]
+    [InlineData(CommandBehavior.SequentialAccess)]
+    public async Task ShouldReturnValueGivenNullableTypeWhenFieldIsReadAsynchronously(CommandBehavior behavior)
+    {
+        // Arrange
+        await using var reader = await OpenAsync([(Numeric, 0)], [Encoding.UTF8.GetBytes("12.34")], behavior);
+
+        // Act
+        var value = await reader.GetFieldValueAsync<decimal?>(0, TestContext.Current.CancellationToken);
+
+        // Assert
+        Assert.Equal(12.34m, value);
     }
 
     [Fact]
@@ -167,8 +257,12 @@ public sealed class ReaderFieldValueTests
                 "object" => FormatObject(reader.GetFieldValue<object>(0)),
                 "dbnull" => FormatObject(reader.GetFieldValue<DBNull>(0)),
                 "numeric" => reader.GetFieldValue<CassieNumeric>(0).Value,
-                "nullable-decimal" => Convert.ToString(reader.GetFieldValue<decimal?>(0), CultureInfo.InvariantCulture),
-                "nullable-int" => Convert.ToString(reader.GetFieldValue<int?>(0), CultureInfo.InvariantCulture),
+                "nullable-decimal" => reader.GetFieldValue<decimal?>(0)?.ToString(CultureInfo.InvariantCulture) ?? "null",
+                "nullable-datetime" => reader.GetFieldValue<DateTime?>(0) is { } value ? FormatDateTime(value) : "null",
+                "nullable-timespan" => reader.GetFieldValue<TimeSpan?>(0)?.ToString("c", CultureInfo.InvariantCulture) ?? "null",
+                "nullable-ulong" => reader.GetFieldValue<ulong?>(0)?.ToString(CultureInfo.InvariantCulture) ?? "null",
+                "nullable-temporal" => reader.GetFieldValue<CassieTemporalValue?>(0) is { } value ? FormatTemporal(value) : "null",
+                "nullable-int" => reader.GetFieldValue<int?>(0)?.ToString(CultureInfo.InvariantCulture) ?? "null",
                 _ => throw new ArgumentException("Unknown type.", nameof(requested))
             };
         }
@@ -176,6 +270,23 @@ public sealed class ReaderFieldValueTests
         {
             return "ex:" + exception.GetType().Name;
         }
+    }
+
+    // Compares each value instead of returning it, so that the read itself is all that could allocate.
+    private static bool IsDefault(CassieDataReader reader, string requested, int ordinal)
+    {
+        return requested switch
+        {
+            "int" => reader.GetFieldValue<int>(ordinal) == 0,
+            "long" => reader.GetFieldValue<long>(ordinal) == 0,
+            "ulong" => reader.GetFieldValue<ulong>(ordinal) == 0,
+            "bool" => !reader.GetFieldValue<bool>(ordinal),
+            "guid" => reader.GetFieldValue<Guid>(ordinal) == Guid.Empty,
+            "nullable-int" => reader.GetFieldValue<int?>(ordinal) is null,
+            "nullable-decimal" => reader.GetFieldValue<decimal?>(ordinal) is null,
+            "nullable-datetime" => reader.GetFieldValue<DateTime?>(ordinal) is null,
+            _ => throw new ArgumentException("Unknown type.", nameof(requested))
+        };
     }
 
     private static string FormatObject(object value)

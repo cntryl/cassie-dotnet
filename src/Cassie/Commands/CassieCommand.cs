@@ -14,6 +14,31 @@ public sealed class CassieCommand : DbCommand
     private string _commandText = string.Empty;
     private int _commandTimeout = 30;
 
+    /// <summary>Creates a command with no text or connection.</summary>
+    public CassieCommand()
+    {
+    }
+
+    /// <summary>Creates a command, taking the default timeout from the connection when there is one.</summary>
+    /// <param name="commandText">The SQL to execute.</param>
+    /// <param name="connection">The connection to run on.</param>
+    /// <param name="transaction">The transaction to run in.</param>
+    public CassieCommand(
+        string? commandText,
+        CassieConnection? connection = null,
+        CassieTransaction? transaction = null
+    )
+    {
+        _commandText = commandText ?? string.Empty;
+        Connection = connection;
+        Transaction = transaction;
+
+        if (connection is not null)
+        {
+            CommandTimeout = connection.DefaultCommandTimeout();
+        }
+    }
+
     /// <inheritdoc />
     [AllowNull]
     public override string CommandText

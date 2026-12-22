@@ -547,8 +547,9 @@ public sealed partial class CassieDataReader : DbDataReader, IDbColumnSchemaGene
     /// <inheritdoc />
     public override T GetFieldValue<T>(int ordinal)
     {
-        return CassieTypeHandlers.FindFieldReader<T>() is { } reader
-            ? reader.Read(this, ordinal)
+        // Only a nullable value type can say NULL; string and other reference types still throw.
+        return default(T) is null && typeof(T).IsValueType && IsDBNull(ordinal) ? default!
+            : CassieTypeHandlers.FindFieldReader<T>() is { } reader ? reader.Read(this, ordinal)
             : base.GetFieldValue<T>(ordinal);
     }
 
@@ -1208,6 +1209,11 @@ public sealed partial class CassieDataReader : DbDataReader, IDbColumnSchemaGene
         };
     }
 
+    internal bool GetBooleanValue(int ordinal)
+    {
+        return TryGetBooleanField(ordinal, out var boolean) ? boolean : (bool)GetValue(ordinal);
+    }
+
     internal TimeSpan GetTimeSpanValue(int ordinal)
     {
         return GetValue(ordinal) switch
@@ -1241,12 +1247,14 @@ public sealed partial class CassieDataReader : DbDataReader, IDbColumnSchemaGene
 
     internal ulong GetUInt64Value(int ordinal)
     {
-        return GetValue(ordinal) switch
-        {
-            uint objectIdentifier => objectIdentifier,
-            CassieNumeric numeric => ConvertNumericToUInt64(numeric),
-            _ => throw new InvalidCastException("The column cannot be read as UInt64.")
-        };
+        return TryGetIntegerField(ordinal, out var integer) && integer >= 0
+            ? (ulong)integer
+            : GetValue(ordinal) switch
+            {
+                uint objectIdentifier => objectIdentifier,
+                CassieNumeric numeric => ConvertNumericToUInt64(numeric),
+                _ => throw new InvalidCastException("The column cannot be read as UInt64.")
+            };
     }
 
     private static ulong ConvertNumericToUInt64(CassieNumeric numeric)

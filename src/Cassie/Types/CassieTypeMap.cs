@@ -102,7 +102,8 @@ internal static class CassieTypeMap
     internal static IEnumerable<int> ObjectIdentifierOids =>
         Types.Where(static type => type.ObjectIdentifier).Select(static type => type.Oid);
 
-    internal static int GetParameterOid(DbParameter parameter)
+    /// <summary>Resolves the type to send for a parameter whose value was already normalized.</summary>
+    internal static int GetParameterOid(DbParameter parameter, object? value)
     {
         ArgumentNullException.ThrowIfNull(parameter);
 
@@ -115,7 +116,7 @@ internal static class CassieTypeMap
 
             if (cassieParameter.PostgresTypeOid != 0)
             {
-                return parameter.Value is CassieTemporalValue temporal &&
+                return value is CassieTemporalValue temporal &&
                        temporal.PostgresTypeOid != cassieParameter.PostgresTypeOid
                     ? throw new ArgumentException(
                         "The temporal value does not match the explicitly selected PostgreSQL type OID.",
@@ -124,8 +125,6 @@ internal static class CassieTypeMap
             }
         }
 
-
-        var value = parameter.Value;
 
         if (value is Array parameterArray and not byte[])
         {

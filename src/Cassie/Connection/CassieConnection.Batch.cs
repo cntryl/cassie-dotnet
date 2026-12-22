@@ -85,7 +85,7 @@ public sealed partial class CassieConnection
         }
     }
 
-    private int DefaultCommandTimeout()
+    internal int DefaultCommandTimeout()
     {
         return _defaultCommandTimeout ??= CommandTimeoutFrom(_connectionString);
     }

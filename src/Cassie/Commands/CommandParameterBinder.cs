@@ -85,8 +85,9 @@ internal static class CommandParameterBinder
                 slot = names.Count + 1;
                 slots.Add(name, slot);
                 names.Add(name);
-                values.Add(parameter.Value is DBNull ? null : parameter.Value);
-                typeOids.Add(CassieTypeMap.GetParameterOid(parameter));
+                var (value, typeOid) = Resolve(parameter);
+                values.Add(value);
+                typeOids.Add(typeOid);
                 parameterFormats.Add(parameter is CassieParameter cassieParameter
                     ? cassieParameter.ParameterFormat
                     : CassieParameterFormat.Auto);
@@ -137,8 +138,7 @@ internal static class CommandParameterBinder
         }
 
 
-        var value = parameter.Value is DBNull ? null : parameter.Value;
-        var typeOid = CassieTypeMap.GetParameterOid(parameter);
+        var (value, typeOid) = Resolve(parameter);
         var format = parameter is CassieParameter cassieParameter
             ? cassieParameter.ParameterFormat
             : CassieParameterFormat.Auto;
@@ -174,8 +174,9 @@ internal static class CommandParameterBinder
             names.Add(parameterName.Length == 0
                 ? (names.Count + 1).ToString(CultureInfo.InvariantCulture)
                 : parameterName);
-            values.Add(parameter.Value is DBNull ? null : parameter.Value);
-            typeOids.Add(CassieTypeMap.GetParameterOid(parameter));
+            var (value, typeOid) = Resolve(parameter);
+            values.Add(value);
+            typeOids.Add(typeOid);
             parameterFormats.Add(parameter is CassieParameter cassieParameter
                 ? cassieParameter.ParameterFormat
                 : CassieParameterFormat.Auto);
@@ -184,6 +185,13 @@ internal static class CommandParameterBinder
         _ = sql.Append(')');
         return new CassiePreparedCommand(sql.ToString(), names.AsReadOnly(), values.AsReadOnly(), typeOids.AsReadOnly(),
             parameterFormats.AsReadOnly());
+    }
+
+    private static (object? Value, int TypeOid) Resolve(DbParameter parameter)
+    {
+        var value = CassieParameterValue.Normalize(parameter.Value);
+        var typeOid = CassieTypeMap.GetParameterOid(parameter, value);
+        return (CassieParameterValue.ForType(value, typeOid), typeOid);
     }
 
     private static string NormalizeParameterName(string name)
